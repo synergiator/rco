@@ -1,0 +1,115 @@
+# Decision records
+
+Short, dated records of decisions that shaped the implementation. Each states the decision, the
+reason, and the consequence accepted with it.
+
+---
+
+## ADR-001 — Milestone 1 scope: local repositories, declared gates
+
+**Decision.** Ship a vertical slice over local repositories whose candidate PRs live at
+`refs/heads/pr/<id>`, with verification commands declared in configuration. GitHub ingestion and
+CP-SAT start in milestones 4 and 2.
+
+**Reason.** The search correctness questions (non-monotonicity, evidence scoping, honest bounds)
+are independent of the provider. A local snapshot isolates them from network, pagination and
+fork-ref failures, so they can be tested against real Git fixtures.
+
+**Cost.** The tool is not yet usable on a live GitHub queue. `rco optimize --repo <url>` fails
+with an explicit message rather than cloning something it cannot pin reproducibly.
+
+---
+
+## ADR-002 — Integration stops at the first conflicting step
+
+**Decision.** An ordered candidate whose step *i* conflicts ends there. The states recorded
+before the conflict are kept as evidence.
+
+**Reason.** Git cannot merge onto a conflicted index, so continuing would require inventing a
+resolution. A sequence whose intermediate states do not merge is inadmissible under both the
+`final` and `incremental` policies, so no admissible candidate is lost.
+
+**Cost.** The "merge a later PR that un-conflicts an earlier one" pattern is not explored. It is
+also not admissible under the declared policies, so it is out of scope rather than overlooked.
+
+---
+
+## ADR-003 — The certified upper bound is matching-based, and stays at K without relations
+
+**Decision.** Compute the bound as a greedy maximal matching over the incompatibility graph plus
+must-exclude and broken-dependency propagation. Never derive a bound from observed failing
+subsets.
+
+**Reason.** Feasibility is not monotone: a PR that fails alone can pass in a larger set
+(`tests/fixtures.py::build_jointly_green`). Any rule of the form "S failed, so nothing
+containing S can pass" is unsound, and so is "the PR failed alone, so it cannot be selected".
+
+**Cost.** With no declared relations the upper bound equals K, so a six-PR repository reports a
+certified gap even when four PRs verify. Reports say so explicitly rather than dressing up an
+estimate as a bound. Milestone 2's CP-SAT model improves this only where real constraints are
+declared or proven.
+
+---
+
+## ADR-004 — A single observed failure generates exactly one no-good
+
+**Decision.** Record a conclusive failure of set S as `Σ(1−x_i for i∈S) + Σ x_i for i∉S ≥ 1` —
+excluding that assignment only — and label its scope in the report.
+
+**Reason.** Under canonical ordering the failure is evidence about that order and that set. The
+specification is explicit that a failed order does not invalidate other orders, and a failed
+subset does not invalidate its supersets.
+
+**Cost.** No-goods provide weak pruning. The adaptive search compensates with repair-by-inclusion
+and seeded subsets rather than aggressive exclusion.
+
+---
+
+## ADR-005 — A fresh re-verification gates every exported release candidate
+
+**Decision.** After search, the selected candidate is re-integrated and re-verified outside the
+cache. Only a fresh `PASS` exports a ref and marks the report's `release_candidate.verified`.
+
+**Reason.** Cached evidence may be stale if the environment drifted outside the recorded
+identity. Exporting an unverified commit as verified is the one failure mode that would make the
+tool actively harmful.
+
+**Cost.** Every run pays for at least one extra integration plus gate execution.
+
+---
+
+## ADR-006 — Parallelism only inside level-synchronous batches
+
+**Decision.** Candidates are generated deterministically, submitted as an ordered batch, and
+consumed in submission order. Worker completion order never reaches a decision.
+
+**Reason.** The specification requires identical selections for identical inputs, seeds and
+outcomes. A thread returning first must not change which subset is tried next.
+
+**Cost.** Search cannot react to a batch result before the whole batch finishes, which wastes
+work when an early candidate already settles the level. Measured on the demo: 40 evaluations for
+a 6-PR instance.
+
+---
+
+## ADR-007 — Flakiness detection costs an explicit `attempts > 1`
+
+**Decision.** `verification.attempts` defaults to 1. When it is greater than 1, every attempt
+runs and a disagreement is classified `FLAKY`, which is inconclusive and blocks a proof.
+
+**Reason.** Re-running everything by default would multiply verification cost for a benefit most
+runs do not need. Making the cost explicit keeps the default honest and cheap.
+
+**Cost.** A flaky suite is only detected when the operator asks for it.
+
+---
+
+## ADR-008 — Refuse to report `PASS` with no declared gates
+
+**Decision.** Empty `verification.setup/build/test` yields `UNRESOLVED` for every candidate and
+`rco inspect` exits 3.
+
+**Reason.** Discovering test commands by convention would silently redefine the meaning of
+"verified" per repository, and inventing a no-op gate would report success for doing nothing.
+
+**Cost.** First use requires writing configuration by hand. This is intentional.

@@ -5,25 +5,32 @@ build-backend = "hatchling.build"
 [project]
 name = "rco"
 version = "0.1.0.dev0"
-description = "Deterministic release candidate optimization (initial scaffold)"
+description = "Deterministic release candidate optimization"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+  "pydantic>=2.9",
+  "PyYAML>=6.0",
+]
 
 [project.scripts]
 rco = "rco.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.9"]
-# Install runtime libraries when their corresponding milestone is implemented.
-# Planned: pydantic, PyYAML, ortools; argparse is in the standard library.
+# Planned for milestone 2: ortools (CP-SAT constraint model).
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rco"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["docker: requires a working Docker-compatible backend"]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

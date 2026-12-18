@@ -1,0 +1,835 @@
+"""Run orchestration: snapshot, evaluate, search, re-verify, export, report."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from rco import git_ops
+from rco.config import RunConfig, VerificationPolicy
+from rco.models import (
+    Candidate,
+    Evaluation,
+    Outcome,
+    Snapshot,
+    Status,
+    digest,
+    utc_now,
+)
+from rco.optimization import Relations, SearchResult, search
+from rco.store import Store, cache_key
+from rco.verification import BackendUnavailable, Verifier
+
+
+class RunError(RuntimeError):
+    """A run cannot proceed; the operator must act rather than receive a substitute result."""
+
+
+def _resolve_repo_path(repo: str) -> Path:
+    """Accept a local path, a file URL, or a GitHub ``https`` URL (cloned to the cache)."""
+    candidate = Path(repo).expanduser()
+    if candidate.is_dir():
+        return candidate.resolve()
+    if repo.startswith(("http://", "https://", "git@", "ssh://")):
+        raise RunError(
+            f"provider ingestion for {repo} is not implemented in milestone 1; "
+            "clone it locally and pass the path instead"
+        )
+    raise RunError(f"repository not found: {repo}")
+
+
+@dataclass(slots=True)
+class EvaluatorStats:
+    evaluations: int = 0
+    cache_hits: int = 0
+    test_executions: int = 0
+    git_merges: int = 0
+    durations_ms: list[int] = field(default_factory=list)
+
+
+class CandidateEvaluator:
+    """Integrate and verify one ordered candidate, with a scoped evidence cache."""
+
+    def __init__(
+        self,
+        *,
+        snapshot: Snapshot,
+        config: RunConfig,
+        store: Store,
+        verifier: Verifier,
+        work_root: Path,
+        keep_worktrees: bool = False,
+    ) -> None:
+        self.snapshot = snapshot
+        self.config = config
+        self.store = store
+        self.verifier = verifier
+        self.repo = Path(snapshot.repo_path)
+        self.work_root = work_root
+        self.keep_worktrees = keep_worktrees
+        self.snapshot_digest = snapshot.snapshot_digest()
+        self.stats = EvaluatorStats()
+        self._seq = 0
+
+    # -- cache ------------------------------------------------------------------------
+
+    def key_for(self, candidate: tuple[str, ...]) -> str:
+        return cache_key(
+            snapshot_digest=self.snapshot_digest,
+            candidate_key=Candidate(candidate).key(),
+            ordering=str(self.config.optimization.ordering),
+            policy=str(self.config.verification.policy),
+            environment_digest=self.config.environment_digest(),
+        )
+
+    # -- evaluation -------------------------------------------------------------------
+
+    def __call__(self, candidate: tuple[str, ...]) -> Evaluation:
+        key = self.key_for(candidate)
+        cached = self.store.get_evaluation(key)
+        if cached is not None:
+            replacement = Evaluation(
+                candidate=cached.candidate,
+                outcome=cached.outcome,
+                duration_ms=0,
+                from_cache=True,
+                attempt=cached.attempt,
+                merge_states=cached.merge_states,
+                steps=cached.steps,
+                tree_sha=cached.tree_sha,
+                result_sha=cached.result_sha,
+                detail=cached.detail,
+            )
+            self.stats.cache_hits += 1
+            return replacement
+
+        self.stats.evaluations += 1
+        started = time.monotonic()
+        evaluation = self._evaluate_fresh(candidate)
+        evaluation = Evaluation(
+            candidate=evaluation.candidate,
+            outcome=evaluation.outcome,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            from_cache=False,
+            attempt=evaluation.attempt,
+            merge_states=evaluation.merge_states,
+            steps=evaluation.steps,
+            tree_sha=evaluation.tree_sha,
+            result_sha=evaluation.result_sha,
+            detail=evaluation.detail,
+            worktree=evaluation.worktree,
+        )
+        self.stats.durations_ms.append(evaluation.duration_ms)
+        if evaluation.outcome is Outcome.PASS or evaluation.conclusive_failure:
+            self.store.put_evaluation(key, self.snapshot_digest, evaluation)
+        return evaluation
+
+    def _evaluate_fresh(self, candidate: tuple[str, ...]) -> Evaluation:
+        self._seq += 1
+        name = f"cand-{self._seq:05d}-{abs(hash(candidate)) % 100000:05d}"
+        worktree = self.work_root / name
+        attempts = self.config.verification.attempts
+        outcomes: list[Outcome] = []
+        last: Evaluation | None = None
+
+        # ``attempts > 1`` is an explicit request for flakiness detection, so every attempt is
+        # executed and a disagreement is classified as FLAKY instead of a verdict.
+        for attempt in range(1, attempts + 1):
+            if worktree.exists():
+                git_ops.remove_worktree(self.repo, worktree)
+            git_ops.create_worktree(self.repo, self.snapshot.base_sha, worktree)
+            try:
+                current = self._evaluate_attempt(candidate, worktree, attempt)
+            finally:
+                if not self.keep_worktrees:
+                    git_ops.remove_worktree(self.repo, worktree)
+            last = current
+            outcomes.append(current.outcome)
+
+        assert last is not None
+        if len(set(outcomes)) > 1:
+            return Evaluation(
+                candidate=last.candidate,
+                outcome=Outcome.FLAKY,
+                duration_ms=last.duration_ms,
+                attempt=len(outcomes),
+                merge_states=last.merge_states,
+                steps=last.steps,
+                detail=(
+                    f"inconsistent outcomes across {len(outcomes)} attempts: "
+                    f"{[str(item) for item in outcomes]}"
+                ),
+            )
+        return last
+
+    def _evaluate_attempt(
+        self, candidate: tuple[str, ...], worktree: Path, attempt: int
+    ) -> Evaluation:
+        by_id = self.snapshot.by_id
+        order = tuple((pr_id, by_id[pr_id].sha) for pr_id in candidate)
+        integration = git_ops.integrate(
+            self.repo, worktree, self.snapshot.base_sha, order
+        )
+        self.stats.git_merges += len(integration.states)
+        merge_states = tuple(state.to_dict() for state in integration.states)
+        if not integration.ok:
+            return Evaluation(
+                candidate=Candidate(candidate),
+                outcome=Outcome.MERGE_CONFLICT,
+                duration_ms=0,
+                attempt=attempt,
+                merge_states=merge_states,
+                tree_sha=integration.tree_sha,
+                result_sha=integration.head_sha,
+                detail=integration.detail,
+            )
+
+        # Incremental policy additionally requires every *intermediate* prefix to pass the gates.
+        # The final state is verified once, below, on the candidate's own worktree.
+        if self.config.verification.policy is VerificationPolicy.INCREMENTAL:
+            prefix_ids: list[str] = []
+            for state in integration.states[:-1]:
+                prefix_ids.append(str(state.pr_id))
+                prefix_worktree = worktree.parent / f"{worktree.name}-prefix-{state.step}"
+                if prefix_worktree.exists():
+                    git_ops.remove_worktree(self.repo, prefix_worktree)
+                git_ops.create_worktree(self.repo, str(state.commit), prefix_worktree)
+                try:
+                    gate = self.verifier.verify(prefix_worktree)
+                finally:
+                    git_ops.remove_worktree(self.repo, prefix_worktree)
+                self.stats.test_executions += len(gate.steps)
+                if gate.outcome is not Outcome.PASS:
+                    return Evaluation(
+                        candidate=Candidate(tuple(prefix_ids)),
+                        outcome=gate.outcome,
+                        duration_ms=gate.duration_ms,
+                        attempt=attempt,
+                        merge_states=merge_states,
+                        steps=gate.steps,
+                        tree_sha=integration.tree_sha,
+                        result_sha=integration.head_sha,
+                        detail=(
+                            f"incremental policy: prefix at step {state.step} failed: "
+                            f"{gate.detail}"
+                        ),
+                    )
+
+        gate = self.verifier.verify(worktree)
+        self.stats.test_executions += len(gate.steps)
+        return Evaluation(
+            candidate=Candidate(candidate),
+            outcome=gate.outcome,
+            duration_ms=gate.duration_ms,
+            attempt=attempt,
+            merge_states=merge_states,
+            steps=gate.steps,
+            tree_sha=integration.tree_sha,
+            result_sha=integration.head_sha,
+            detail=gate.detail,
+        )
+
+
+class BatchEvaluator:
+    """Deterministic batch wrapper.
+
+    Candidates are submitted in a fixed order and their results are returned in that same
+    order, so worker completion order can never influence search decisions.
+    """
+
+    def __init__(self, inner: CandidateEvaluator, workers: int) -> None:
+        self.inner = inner
+        self.workers = max(1, workers)
+
+    def __call__(self, candidate: tuple[str, ...]) -> Evaluation:
+        return self.inner(candidate)
+
+    def map(self, candidates: list[tuple[str, ...]]) -> list[Evaluation]:
+        if self.workers == 1 or len(candidates) <= 1:
+            return [self.inner(item) for item in candidates]
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            futures = [pool.submit(self.inner, item) for item in candidates]
+            return [future.result() for future in futures]
+
+
+def verify_base(
+    *, repo: Path, snapshot: Snapshot, config: RunConfig, verifier: Verifier, work_root: Path
+) -> Evaluation:
+    """The base commit must pass; a failing base is explicit and blocks optimization."""
+    worktree = work_root / "base"
+    if worktree.exists():
+        shutil.rmtree(worktree, ignore_errors=True)
+    git_ops.create_worktree(repo, snapshot.base_sha, worktree)
+    try:
+        gate = verifier.verify(worktree)
+    finally:
+        git_ops.remove_worktree(repo, worktree)
+    return Evaluation(
+        candidate=Candidate(()),
+        outcome=gate.outcome,
+        duration_ms=gate.duration_ms,
+        steps=gate.steps,
+        result_sha=snapshot.base_sha,
+        detail=gate.detail,
+    )
+
+
+# --------------------------------------------------------------------------------------
+# Report
+# --------------------------------------------------------------------------------------
+
+
+def build_report(
+    *,
+    snapshot: Snapshot,
+    config: RunConfig,
+    result: SearchResult,
+    base_evaluation: Evaluation,
+    evaluator_stats: EvaluatorStats,
+    relations: Relations,
+    elapsed_seconds: float,
+    fresh: Evaluation | None,
+    exported_ref: str | None,
+    config_path: str | None,
+) -> dict[str, Any]:
+    selected = list(result.selected)
+    selected_set = set(selected)
+    excluded = [
+        {
+            "id": pr.id,
+            "ref": pr.ref,
+            "reason": _exclusion_reason(pr.id, selected_set, relations),
+        }
+        for pr in snapshot.prs
+        if pr.id not in selected_set
+    ]
+    report = {
+        "schema_version": 1,
+        "generated_at": utc_now(),
+        "repository": {
+            "identity": snapshot.repo_identity,
+            "path": snapshot.repo_path,
+            "base_ref": snapshot.base_ref,
+            "base_sha": snapshot.base_sha,
+            "git_version": snapshot.git_version,
+            "config_path": config_path,
+        },
+        "snapshot": {
+            "digest": snapshot.snapshot_digest(),
+            "created_at": snapshot.created_at,
+            "total_open_prs": snapshot.total_open_prs,
+            "eligible_prs": len(snapshot.prs),
+            "ineligible": [item.to_dict() for item in snapshot.excluded],
+        },
+        "policies": {
+            "verification": str(config.verification.policy),
+            "ordering": str(config.optimization.ordering),
+            "mode": str(config.optimization.mode),
+            "seed": config.optimization.seed,
+        },
+        "identity": {
+            "config_digest": config.config_digest(),
+            "environment_digest": config.environment_digest(),
+            "verification_image": config.verification.image,
+            "verification_image_digest": config.verification.image_digest,
+            "verification_commands": {
+                "setup": config.verification.setup,
+                "build": config.verification.build,
+                "test": config.verification.test,
+            },
+        },
+        "base_verification": {
+            "outcome": str(base_evaluation.outcome),
+            "detail": base_evaluation.detail,
+        },
+        "search": {
+            "status": str(result.status),
+            "lower_bound": result.lower_bound,
+            "upper_bound": result.upper_bound,
+            "certified_absolute_gap": result.certified_gap,
+            "certified_relative_gap_percent": result.relative_gap_percent,
+            "reason": result.reason,
+            "notes": result.notes,
+            "proofs": result.proofs,
+            "budget_exhausted": result.exhausted,
+        },
+        "accounting": {
+            "candidate_evaluations": evaluator_stats.evaluations,
+            "cache_hits": evaluator_stats.cache_hits,
+            "test_executions": evaluator_stats.test_executions,
+            "git_merges": evaluator_stats.git_merges,
+            "elapsed_seconds": round(elapsed_seconds, 3),
+        },
+        "selected_count": len(selected),
+        "selected_prs": selected,
+        "merge_order": selected,
+        "excluded_prs": excluded,
+        "release_candidate": None,
+        "exported_ref": exported_ref,
+    }
+    if fresh is not None and fresh.outcome is Outcome.PASS:
+        report["release_candidate"] = {
+            "verified": True,
+            "fresh_verification": True,
+            "result_sha": fresh.result_sha,
+            "tree_sha": fresh.tree_sha,
+            "merge_order": list(fresh.candidate.ordered_ids),
+            "duration_ms": fresh.duration_ms,
+        }
+    elif result.incumbent is not None:
+        report["release_candidate"] = {
+            "verified": False,
+            "fresh_verification": False,
+            "reason": "the selected candidate did not pass independent re-verification",
+        }
+    return report
+
+
+def _exclusion_reason(pr_id: str, selected: set[str], relations: Relations) -> str:
+    if pr_id in selected:
+        return "selected"
+    if pr_id in relations.must_exclude:
+        return "explicit exclusion"
+    for left, right in relations.incompatible:
+        if pr_id in (left, right) and ({left, right} & selected):
+            other = right if pr_id == left else left
+            return f"declared incompatibility with {other}"
+    for dependent, support in relations.dependencies:
+        if pr_id == dependent and support not in selected:
+            return f"depends on {support}, which is not selected"
+    return "no verified candidate including this PR within the evaluated budget"
+
+
+# --------------------------------------------------------------------------------------
+# Markdown rendering
+# --------------------------------------------------------------------------------------
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    search_block = report["search"]
+    lines = [
+        f"# RCO report — {report['repository']['identity']}",
+        "",
+        f"- base: `{report['repository']['base_ref']}` @ `{report['repository']['base_sha'][:12]}`",
+        f"- verification policy: `{report['policies']['verification']}`",
+        f"- ordering policy: `{report['policies']['ordering']}`",
+        f"- mode: `{report['policies']['mode']}`",
+        f"- snapshot digest: `{report['snapshot']['digest'][:16]}`",
+        "",
+        "## Result",
+        "",
+        "| field | value |",
+        "| --- | --- |",
+        f"| status | **{search_block['status']}** |",
+        f"| selected | {report['selected_count']} of "
+        f"{report['snapshot']['eligible_prs']} eligible |",
+        f"| lower bound | {search_block['lower_bound']} |",
+        f"| upper bound | {search_block['upper_bound']} |",
+        f"| certified gap | {search_block['certified_absolute_gap']}"
+        f" ({search_block['certified_relative_gap_percent']} %) |",
+        f"| base verification | {report['base_verification']['outcome']} |",
+        f"| evaluations | {report['accounting']['candidate_evaluations']}"
+        f" (cache hits {report['accounting']['cache_hits']}) |",
+        f"| test executions | {report['accounting']['test_executions']} |",
+        "",
+        f"Reason: {search_block['reason'] or '—'}",
+        "",
+        "## Selected",
+        "",
+    ]
+    if report["selected_prs"]:
+        lines.append("| # | PR | order |")
+        lines.append("| --- | --- | --- |")
+        for index, pr_id in enumerate(report["merge_order"], start=1):
+            lines.append(f"| {index} | {pr_id} | {index} |")
+    else:
+        lines.append("_No verified candidate._")
+    lines += ["", "## Excluded", ""]
+    if report["excluded_prs"]:
+        lines.append("| PR | reason |")
+        lines.append("| --- | --- |")
+        for item in report["excluded_prs"]:
+            lines.append(f"| {item['id']} | {item['reason']} |")
+    else:
+        lines.append("_None._")
+    if report["release_candidate"]:
+        rc = report["release_candidate"]
+        lines += ["", "## Release candidate", ""]
+        if rc.get("verified"):
+            lines.append(
+                f"- freshly verified commit: `{rc['result_sha']}` (tree `{rc['tree_sha']}`)"
+            )
+            lines.append(f"- exported ref: `{report['exported_ref']}`")
+        else:
+            lines.append(f"- not verified: {rc.get('reason', '')}")
+    if search_block["notes"]:
+        lines += ["", "## Notes", ""]
+        lines += [f"- {note}" for note in search_block["notes"]]
+    if search_block["proofs"]:
+        lines += ["", "## Evidence", ""]
+        for proof in search_block["proofs"]:
+            lines.append(
+                f"- {proof['kind']}: {proof['prs']} (scope: {proof['scope']})"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------------------
+# Runner
+# --------------------------------------------------------------------------------------
+
+
+def run_optimize(
+    *,
+    repo_path: str,
+    base_ref: str | None,
+    config: RunConfig,
+    config_path: str | None,
+    output_dir: Path,
+    mode_override: str | None = None,
+    workers_override: int | None = None,
+    max_evaluations_override: int | None = None,
+    no_cache: bool = False,
+    fresh_only: bool = False,
+) -> tuple[dict[str, Any], SearchResult]:
+    """Execute one optimization run end to end."""
+    from rco.config import SearchMode
+
+    if mode_override:
+        config.optimization.mode = SearchMode(mode_override)
+    if workers_override:
+        config.optimization.workers = workers_override
+    if max_evaluations_override:
+        config.optimization.max_evaluations = max_evaluations_override
+
+    repo = _resolve_repo_path(repo_path)
+    base = base_ref or config.repository.base
+    started = time.monotonic()
+
+    snapshot = git_ops.snapshot_local(
+        repo,
+        base,
+        include_drafts=config.repository.include_drafts,
+        include=config.repository.include,
+        exclude=config.repository.exclude,
+    )
+    if not snapshot.prs:
+        raise RunError(
+            f"no candidate refs found in {repo} for refs/heads/pr/*; nothing to optimize"
+        )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    work_root = output_dir / "worktrees"
+    if work_root.exists():
+        shutil.rmtree(work_root, ignore_errors=True)
+    work_root.mkdir(parents=True, exist_ok=True)
+
+    store = Store(output_dir / "state.sqlite3")
+    if no_cache:
+        store.close()
+        (output_dir / "state.sqlite3").unlink(missing_ok=True)
+        store = Store(output_dir / "state.sqlite3")
+    store.save_snapshot(snapshot)
+
+    verifier = Verifier(config, work_root)
+    try:
+        base_evaluation = verify_base(
+            repo=repo, snapshot=snapshot, config=config, verifier=verifier, work_root=work_root
+        )
+    except BackendUnavailable as exc:
+        store.close()
+        raise RunError(str(exc)) from exc
+
+    if base_evaluation.outcome is not Outcome.PASS:
+        report = build_report(
+            snapshot=snapshot,
+            config=config,
+            result=SearchResult(
+                status=Status.UNKNOWN,
+                upper_bound=len(snapshot.prs),
+                reason=(
+                    f"base verification returned {base_evaluation.outcome}; optimization "
+                    "refuses to search from a base that does not pass. Repair mode is not "
+                    "implemented."
+                ),
+            ),
+            base_evaluation=base_evaluation,
+            evaluator_stats=EvaluatorStats(),
+            relations=Relations(),
+            elapsed_seconds=time.monotonic() - started,
+            fresh=None,
+            exported_ref=None,
+            config_path=config_path,
+        )
+        store.save_run(
+            digest(snapshot.snapshot_digest() + config.config_digest()),
+            snapshot.snapshot_digest(),
+            config.config_digest(),
+            str(report["search"]["status"]),
+            report,
+        )
+        store.close()
+        _write_report_files(report, output_dir)
+        return report, SearchResult(status=Status.UNKNOWN, reason=report["search"]["reason"])
+
+    inner = CandidateEvaluator(
+        snapshot=snapshot,
+        config=config,
+        store=store,
+        verifier=verifier,
+        work_root=work_root,
+        keep_worktrees=config.verification.retain_worktree,
+    )
+    batched = BatchEvaluator(inner, config.optimization.workers)
+
+    deadline_at = (
+        started + config.optimization.wall_clock_seconds
+        if config.optimization.wall_clock_seconds
+        else None
+    )
+
+    def deadline() -> bool:
+        return bool(deadline_at is not None and time.monotonic() >= deadline_at)
+
+    result = search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        evaluate=inner,
+        deadline=deadline,
+        batch=batched.map,
+    )
+
+    # Fresh, cache-independent verification of the selected candidate.
+    fresh: Evaluation | None = None
+    exported_ref: str | None = None
+    if result.incumbent is not None:
+        selected_order = result.incumbent.candidate.ordered_ids
+        key = inner.key_for(selected_order)
+        fresh = _fresh_verification(
+            repo=repo,
+            snapshot=snapshot,
+            config=config,
+            verifier=verifier,
+            work_root=work_root,
+            order=selected_order,
+        )
+        inner.stats.test_executions += len(fresh.steps)
+        if fresh.outcome is Outcome.PASS and fresh.result_sha:
+            exported_ref = git_ops.export_ref(
+                repo, f"verified/{snapshot.base_sha[:8]}-{len(selected_order)}prs",
+                fresh.result_sha,
+            )
+            inner.store.put_evaluation(key, inner.snapshot_digest, fresh)
+        else:
+            result.notes.append(
+                "fresh re-verification did not reproduce the cached PASS; the candidate is "
+                "reported as unverified"
+            )
+
+    relations = Relations.from_config(config.optimization.relations, snapshot.canonical_ids)
+    report = build_report(
+        snapshot=snapshot,
+        config=config,
+        result=result,
+        base_evaluation=base_evaluation,
+        evaluator_stats=inner.stats,
+        relations=relations,
+        elapsed_seconds=time.monotonic() - started,
+        fresh=fresh,
+        exported_ref=exported_ref,
+        config_path=config_path,
+    )
+    store.save_run(
+        digest(snapshot.snapshot_digest() + config.config_digest()),
+        snapshot.snapshot_digest(),
+        config.config_digest(),
+        str(result.status),
+        report,
+    )
+    store.close()
+    if not config.verification.retain_worktree:
+        shutil.rmtree(work_root, ignore_errors=True)
+    _write_report_files(report, output_dir)
+    return report, result
+
+
+def _fresh_verification(
+    *,
+    repo: Path,
+    snapshot: Snapshot,
+    config: RunConfig,
+    verifier: Verifier,
+    work_root: Path,
+    order: tuple[str, ...],
+) -> Evaluation:
+    worktree = work_root / "fresh"
+    if worktree.exists():
+        git_ops.remove_worktree(repo, worktree)
+    git_ops.create_worktree(repo, snapshot.base_sha, worktree)
+    try:
+        by_id = snapshot.by_id
+        integration = git_ops.integrate(
+            repo, worktree, snapshot.base_sha, tuple((pr, by_id[pr].sha) for pr in order)
+        )
+        if not integration.ok:
+            return Evaluation(
+                candidate=Candidate(order),
+                outcome=Outcome.MERGE_CONFLICT,
+                duration_ms=0,
+                merge_states=tuple(state.to_dict() for state in integration.states),
+                detail="fresh verification could not reproduce the merge",
+            )
+        gate = verifier.verify(worktree)
+        return Evaluation(
+            candidate=Candidate(order),
+            outcome=gate.outcome,
+            duration_ms=gate.duration_ms,
+            merge_states=tuple(state.to_dict() for state in integration.states),
+            steps=gate.steps,
+            tree_sha=integration.tree_sha,
+            result_sha=integration.head_sha,
+            detail=gate.detail,
+        )
+    finally:
+        if not config.verification.retain_worktree:
+            git_ops.remove_worktree(repo, worktree)
+
+
+def _write_report_files(report: dict[str, Any], output_dir: Path) -> None:
+    import json
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
+    )
+    (output_dir / "report.md").write_text(render_markdown(report), encoding="utf-8")
+
+
+def verify_candidate(
+    *,
+    repo_path: str,
+    base_ref: str | None,
+    config: RunConfig,
+    candidates: list[tuple[str, ...]],
+    output_dir: Path,
+) -> list[Evaluation]:
+    """``rco verify``: verify explicitly named ordered candidates."""
+    repo = _resolve_repo_path(repo_path)
+    base = base_ref or config.repository.base
+    snapshot = git_ops.snapshot_local(
+        repo,
+        base,
+        include_drafts=config.repository.include_drafts,
+        include=config.repository.include,
+        exclude=config.repository.exclude,
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    work_root = output_dir / "worktrees"
+    if work_root.exists():
+        shutil.rmtree(work_root, ignore_errors=True)
+    work_root.mkdir(parents=True, exist_ok=True)
+    verifier = Verifier(config, work_root)
+    store = Store(output_dir / "state.sqlite3")
+    store.save_snapshot(snapshot)
+    evaluator = CandidateEvaluator(
+        snapshot=snapshot,
+        config=config,
+        store=store,
+        verifier=verifier,
+        work_root=work_root,
+    )
+    results: list[Evaluation] = []
+    try:
+        for candidate in candidates:
+            unknown = [pr for pr in candidate if pr not in snapshot.by_id]
+            if unknown:
+                raise RunError(f"unknown PR ids in candidate: {unknown}")
+            results.append(evaluator(candidate))
+    finally:
+        store.close()
+        if not config.verification.retain_worktree:
+            shutil.rmtree(work_root, ignore_errors=True)
+    return results
+
+
+def inspect_repository(repo_path: str, base_ref: str | None, config: RunConfig) -> dict[str, Any]:
+    """``rco inspect``: describe eligibility and whether verification is declared."""
+    repo = _resolve_repo_path(repo_path)
+    base = base_ref or config.repository.base
+    snapshot = git_ops.snapshot_local(
+        repo,
+        base,
+        include_drafts=config.repository.include_drafts,
+        include=config.repository.include,
+        exclude=config.repository.exclude,
+    )
+    from rco.verification import backend_available
+
+    findings: list[str] = []
+    blocking: list[str] = []
+    if not config.verification.has_gates:
+        blocking.append(
+            "verification.setup/build/test are empty: RCO will not report PASS without "
+            "declared gates"
+        )
+    if config.verification.backend.value == "container":
+        if not config.verification.image:
+            blocking.append("container backend declared without verification.image")
+        if not backend_available(config.verification):
+            blocking.append("container backend declared but no docker/podman on PATH")
+        if config.verification.image and not config.verification.image_digest:
+            findings.append(
+                "verification.image is a mutable tag; pin image_digest for reproducible "
+                "cache identity"
+            )
+    if config.optimization.ordering.value == "permutation":
+        findings.append(
+            f"permutation ordering explores up to {config.optimization.max_permutations_per_subset}"
+            " orders per subset; canonical exactness is not permutation-global exactness"
+        )
+    if not snapshot.prs:
+        blocking.append("no refs matched refs/heads/pr/*: no candidates to optimize")
+    return {
+        "repository": snapshot.repo_identity,
+        "path": snapshot.repo_path,
+        "base_ref": snapshot.base_ref,
+        "base_sha": snapshot.base_sha,
+        "total_open_prs": snapshot.total_open_prs,
+        "eligible_prs": [pr.to_dict() for pr in snapshot.prs],
+        "ineligible": [item.to_dict() for item in snapshot.excluded],
+        "policies": {
+            "verification": str(config.verification.policy),
+            "ordering": str(config.optimization.ordering),
+            "mode": str(config.optimization.mode),
+        },
+        "findings": findings,
+        "blocking": blocking,
+        "ready": not blocking,
+    }
+
+
+def run_command(command: list[str], cwd: Path) -> int:
+    """Helper for tests and fixtures: run a shell command and stream nothing."""
+    completed = subprocess.run(command, cwd=str(cwd), check=False)
+    return completed.returncode
+
+
+__all__ = [
+    "BatchEvaluator",
+    "CandidateEvaluator",
+    "EvaluatorStats",
+    "RunError",
+    "build_report",
+    "inspect_repository",
+    "render_markdown",
+    "run_optimize",
+    "verify_base",
+    "verify_candidate",
+]

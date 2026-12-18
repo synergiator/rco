@@ -1,0 +1,203 @@
+"""SQLite persistence for snapshots, evaluations, merge states and optimizer checkpoints.
+
+Cache identity is explicit and composite: base SHA and PR SHAs (snapshot digest), ordered
+candidate, ordering policy, verification policy, and the verification environment digest.
+Evidence produced under a different identity is never reused.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+from rco.models import Evaluation, Snapshot, digest
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS snapshots (
+    snapshot_digest TEXT PRIMARY KEY,
+    repo_identity   TEXT NOT NULL,
+    base_sha        TEXT NOT NULL,
+    payload         TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS evaluations (
+    cache_key        TEXT PRIMARY KEY,
+    snapshot_digest  TEXT NOT NULL,
+    candidate_key    TEXT NOT NULL,
+    outcome          TEXT NOT NULL,
+    conclusive       INTEGER NOT NULL,
+    payload          TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id          TEXT PRIMARY KEY,
+    snapshot_digest TEXT NOT NULL,
+    config_digest   TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    payload         TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS evaluations_snapshot ON evaluations(snapshot_digest);
+"""
+
+
+def cache_key(
+    *,
+    snapshot_digest: str,
+    candidate_key: str,
+    ordering: str,
+    policy: str,
+    environment_digest: str,
+) -> str:
+    return digest(
+        {
+            "snapshot": snapshot_digest,
+            "candidate": candidate_key,
+            "ordering": ordering,
+            "policy": policy,
+            "environment": environment_digest,
+        }
+    )
+
+
+class Store:
+    """Thin transactional wrapper around one SQLite database file.
+
+    The connection is shared by worker threads, so access is serialised with a lock. SQLite
+    writes are transactional, and the lock keeps statement interleaving predictable.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock, self._conn:
+            self._conn.executescript(SCHEMA)
+
+    # -- snapshots --------------------------------------------------------------------
+
+    def save_snapshot(self, snapshot: Snapshot) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO snapshots "
+                "(snapshot_digest, repo_identity, base_sha, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    snapshot.snapshot_digest(),
+                    snapshot.repo_identity,
+                    snapshot.base_sha,
+                    json.dumps(snapshot.to_dict()),
+                    snapshot.created_at,
+                ),
+            )
+
+    def load_snapshot(self, snapshot_digest: str) -> Snapshot | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload FROM snapshots WHERE snapshot_digest = ?", (snapshot_digest,)
+            ).fetchone()
+        return Snapshot.from_dict(json.loads(row["payload"])) if row else None
+
+    # -- evaluations ------------------------------------------------------------------
+
+    def get_evaluation(self, cache: str) -> Evaluation | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload FROM evaluations WHERE cache_key = ?", (cache,)
+            ).fetchone()
+        if not row:
+            return None
+        payload = json.loads(row["payload"])
+        return evaluation_from_dict(payload)
+
+    def put_evaluation(
+        self, cache: str, snapshot_digest: str, evaluation: Evaluation
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO evaluations (cache_key, snapshot_digest, "
+                "candidate_key, outcome, conclusive, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+                (
+                    cache,
+                    snapshot_digest,
+                    evaluation.candidate.key(),
+                    str(evaluation.outcome),
+                    1 if evaluation.conclusive_failure or evaluation.passed else 0,
+                    json.dumps(evaluation.to_dict()),
+                ),
+            )
+
+    def count_evaluations(self, snapshot_digest: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM evaluations WHERE snapshot_digest = ?",
+                (snapshot_digest,),
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
+    # -- runs -------------------------------------------------------------------------
+
+    def save_run(
+        self, run_id: str, snapshot_digest: str, config_digest: str, status: str, payload: dict
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO runs "
+                "(run_id, snapshot_digest, config_digest, status, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?, datetime('now'))",
+                (
+                    run_id,
+                    snapshot_digest,
+                    config_digest,
+                    status,
+                    json.dumps(payload, default=str),
+                ),
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def evaluation_from_dict(payload: dict[str, Any]) -> Evaluation:
+    from rco.models import Candidate, Outcome, StepResult
+
+    candidate = Candidate(tuple(payload["candidate"]["ordered_ids"]))
+    return Evaluation(
+        candidate=candidate,
+        outcome=Outcome(payload["outcome"]),
+        duration_ms=payload.get("duration_ms", 0),
+        from_cache=payload.get("from_cache", False),
+        attempt=payload.get("attempt", 1),
+        merge_states=tuple(payload.get("merge_states", ())),
+        steps=tuple(
+            StepResult(
+                name=step["name"],
+                category=step["category"],
+                command=step["command"],
+                exit_code=step.get("exit_code"),
+                duration_ms=step.get("duration_ms", 0),
+                log_tail=step.get("log_tail", ""),
+            )
+            for step in payload.get("steps", ())
+        ),
+        tree_sha=payload.get("tree_sha"),
+        result_sha=payload.get("result_sha"),
+        detail=payload.get("detail", ""),
+        worktree=payload.get("worktree"),
+    )

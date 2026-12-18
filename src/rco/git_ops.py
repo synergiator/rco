@@ -1,0 +1,369 @@
+"""Git plumbing: reading a repository, pinning a snapshot, integrating ordered candidates.
+
+Only the Git CLI is used, so merge semantics are exactly the ones a maintainer would get.
+Every candidate is integrated in its own worktree created from the pinned base commit; the
+source repository is never modified and no upstream ref is ever written.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from rco.models import Exclusion, PullRequest, Snapshot
+
+FIXED_IDENT = {
+    "GIT_AUTHOR_NAME": "RCO",
+    "GIT_AUTHOR_EMAIL": "rco@localhost.invalid",
+    "GIT_COMMITTER_NAME": "RCO",
+    "GIT_COMMITTER_EMAIL": "rco@localhost.invalid",
+    "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+0000",
+    "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+0000",
+}
+
+
+class GitError(RuntimeError):
+    """A Git command failed in a way that is not a candidate conflict."""
+
+
+def run_git(
+    args: list[str],
+    cwd: str | Path,
+    *,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    full_env = {**os.environ, **FIXED_IDENT, "GIT_TERMINAL_PROMPT": "0"}
+    if env:
+        full_env.update(env)
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        env=full_env,
+        input=input_text,
+        check=False,
+    )
+    if check and completed.returncode != 0:
+        raise GitError(
+            f"git {' '.join(args)} failed ({completed.returncode}): "
+            f"{(completed.stderr or completed.stdout).strip()}"
+        )
+    return completed
+
+
+def git_version() -> str:
+    return run_git(["--version"], Path.cwd()).stdout.strip()
+
+
+def repo_identity(path: str | Path) -> str:
+    """Stable identity: remote URL when present, otherwise the absolute path."""
+    path = Path(path)
+    remote = run_git(["config", "--get", "remote.origin.url"], path, check=False)
+    if remote.returncode == 0 and remote.stdout.strip():
+        return remote.stdout.strip()
+    return str(path.resolve())
+
+
+def resolve_commit(path: str | Path, ref: str) -> str:
+    completed = run_git(["rev-parse", "--verify", f"{ref}^{{commit}}"], path, check=False)
+    if completed.returncode != 0:
+        raise GitError(f"cannot resolve {ref!r} to a commit in {path}")
+    return completed.stdout.strip()
+
+
+def list_refs(path: str | Path, pattern: str) -> list[tuple[str, str]]:
+    """List refs matching a pattern as (short name, sha), sorted by short name."""
+    completed = run_git(
+        ["for-each-ref", "--format=%(refname:short)%09%(objectname)", pattern], path, check=False
+    )
+    if completed.returncode != 0:
+        return []
+    entries: list[tuple[str, str]] = []
+    for line in completed.stdout.splitlines():
+        if not line.strip():
+            continue
+        name, _, sha = line.partition("\t")
+        entries.append((name.strip(), sha.strip()))
+    return sorted(entries)
+
+
+def changed_files(path: str | Path, base_sha: str, head_sha: str) -> tuple[str, ...]:
+    completed = run_git(
+        ["diff", "--name-only", f"{base_sha}...{head_sha}"], path, check=False
+    )
+    if completed.returncode != 0:
+        return ()
+    return tuple(line for line in completed.stdout.splitlines() if line)
+
+
+def changed_lines(path: str | Path, base_sha: str, head_sha: str) -> int:
+    completed = run_git(
+        ["diff", "--numstat", f"{base_sha}...{head_sha}"], path, check=False
+    )
+    if completed.returncode != 0:
+        return 0
+    total = 0
+    for line in completed.stdout.splitlines():
+        added, _, removed = line.partition("\t")
+        for token in (added, removed.split("\t")[0] if "\t" in removed else removed):
+            if token.isdigit():
+                total += int(token)
+    return total
+
+
+_PR_ID = re.compile(r"(\d+)")
+
+
+def _pr_id(name: str) -> str:
+    match = _PR_ID.search(name.rsplit("/", 1)[-1])
+    return match.group(1) if match else name.rsplit("/", 1)[-1]
+
+
+def commit_subject(path: str | Path, sha: str) -> str:
+    completed = run_git(["log", "-1", "--format=%s", sha], path, check=False)
+    return completed.stdout.strip() if completed.returncode == 0 else ""
+
+
+def snapshot_local(
+    path: str | Path,
+    base_ref: str = "main",
+    *,
+    include_drafts: bool = False,
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+    ref_pattern: str = "refs/heads/pr/*",
+) -> Snapshot:
+    """Pin a local repository: base commit plus every ref matching ``ref_pattern``.
+
+    Local repositories have no draft metadata; ``include_drafts`` is accepted for parity with
+    provider-based snapshots. Refs that cannot be resolved are recorded as exclusions rather
+    than silently dropped.
+    """
+    path = Path(path)
+    base_sha = resolve_commit(path, base_ref)
+    refs = list_refs(path, ref_pattern)
+    include = [item for item in (include or []) if item]
+    exclude = [item for item in (exclude or []) if item]
+
+    prs: list[PullRequest] = []
+    excluded: list[Exclusion] = []
+    seen: dict[str, str] = {}
+
+    for name, sha in refs:
+        pr_id = _pr_id(name)
+        if include and pr_id not in include:
+            excluded.append(Exclusion(id=pr_id, ref=name, reason="not in include list"))
+            continue
+        if pr_id in exclude:
+            excluded.append(Exclusion(id=pr_id, ref=name, reason="explicitly excluded"))
+            continue
+        if pr_id in seen:
+            excluded.append(
+                Exclusion(id=pr_id, ref=name, reason=f"duplicate PR id (also {seen[pr_id]})")
+            )
+            continue
+        if not include_drafts and name.rsplit("/", 1)[-1].startswith("draft/"):
+            excluded.append(Exclusion(id=pr_id, ref=name, reason="draft"))
+            continue
+        resolved = run_git(["rev-parse", "--verify", f"{sha}^{{commit}}"], path, check=False)
+        if resolved.returncode != 0:
+            excluded.append(Exclusion(id=pr_id, ref=name, reason="unresolvable ref"))
+            continue
+        head_sha = resolved.stdout.strip()
+        seen[pr_id] = name
+        prs.append(
+            PullRequest(
+                id=pr_id,
+                ref=name,
+                sha=head_sha,
+                title=commit_subject(path, head_sha),
+                changed_files=changed_files(path, base_sha, head_sha),
+                changed_lines=changed_lines(path, base_sha, head_sha),
+            )
+        )
+
+    prs.sort(key=lambda pr: (pr.id.zfill(12)))
+    return Snapshot(
+        repo_path=str(path.resolve()),
+        repo_identity=repo_identity(path),
+        base_ref=base_ref,
+        base_sha=base_sha,
+        prs=tuple(prs),
+        total_open_prs=len(refs),
+        git_version=git_version(),
+        excluded=tuple(excluded),
+    )
+
+
+# --------------------------------------------------------------------------------------
+# Integration
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrationState:
+    """One intermediate state of an ordered integration."""
+
+    step: int
+    pr_id: str | None
+    head_sha: str | None
+    ok: bool
+    commit: str | None = None
+    tree: str | None = None
+    conflict_files: tuple[str, ...] = ()
+    message: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step": self.step,
+            "pr_id": self.pr_id,
+            "head_sha": self.head_sha,
+            "ok": self.ok,
+            "commit": self.commit,
+            "tree": self.tree,
+            "conflict_files": list(self.conflict_files),
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrationResult:
+    ok: bool
+    states: tuple[IntegrationState, ...]
+    worktree: Path
+    head_sha: str
+    tree_sha: str | None
+    conflict_files: tuple[str, ...] = ()
+    detail: str = ""
+
+
+#: Serialises worktree administration: `git worktree add/remove` mutate shared state in the
+#: repository's `worktrees/` directory, so concurrent candidates must not race there.
+_WORKTREE_LOCK = threading.Lock()
+
+
+def create_worktree(repo: Path, base_sha: str, destination: Path) -> Path:
+    """Create a detached worktree at ``base_sha``."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with _WORKTREE_LOCK:
+        run_git(["worktree", "add", "--detach", str(destination), base_sha], repo)
+    return destination
+
+
+def remove_worktree(repo: Path, destination: Path) -> None:
+    with _WORKTREE_LOCK:
+        run_git(["worktree", "remove", "--force", str(destination)], repo, check=False)
+        if destination.exists():  # pragma: no cover - defensive
+            shutil.rmtree(destination, ignore_errors=True)
+        run_git(["worktree", "prune"], repo, check=False)
+
+
+def head_of(worktree: Path) -> str:
+    return run_git(["rev-parse", "HEAD"], worktree).stdout.strip()
+
+
+def integrate(
+    repo: Path,
+    worktree: Path,
+    base_sha: str,
+    order: tuple[tuple[str, str], ...],
+) -> IntegrationResult:
+    """Merge ``order`` ([(pr_id, sha)]) sequentially on top of ``base_sha``.
+
+    Integration stops at the first conflicting step: a candidate whose intermediate states do
+    not all merge is not admissible under either policy, so there is nothing to gain from
+    continuing. The states recorded before the conflict are returned with the candidate.
+    """
+    states: list[IntegrationState] = []
+    last_conflicts: list[str] = []
+
+    for index, (pr_id, head_sha) in enumerate(order, start=1):
+        merge = run_git(
+            [
+                "merge",
+                "--no-ff",
+                "-m",
+                f"rco: integrate {pr_id} ({head_sha[:12]})",
+                head_sha,
+            ],
+            worktree,
+            check=False,
+            env={"GIT_MERGE_AUTOEDIT": "no"},
+        )
+        commit = run_git(["rev-parse", "HEAD"], worktree, check=False)
+        if merge.returncode == 0:
+            states.append(
+                IntegrationState(
+                    step=index,
+                    pr_id=pr_id,
+                    head_sha=head_sha,
+                    ok=True,
+                    commit=commit.stdout.strip(),
+                )
+            )
+            continue
+
+        conflict_output = run_git(
+            ["diff", "--name-only", "--diff-filter=U"], worktree, check=False
+        )
+        conflicts = tuple(
+            line for line in conflict_output.stdout.splitlines() if line.strip()
+        )
+        last_conflicts = list(conflicts) or last_conflicts
+        message = (merge.stdout + merge.stderr).strip()
+        states.append(
+            IntegrationState(
+                step=index,
+                pr_id=pr_id,
+                head_sha=head_sha,
+                ok=False,
+                conflict_files=conflicts,
+                message=message[:2000],
+            )
+        )
+        run_git(["merge", "--abort"], worktree, check=False)
+        final_head = head_of(worktree)
+        tree = run_git(["rev-parse", f"{final_head}^{{tree}}"], worktree, check=False)
+        return IntegrationResult(
+            ok=False,
+            states=tuple(states),
+            worktree=worktree,
+            head_sha=final_head,
+            tree_sha=tree.stdout.strip() if tree.returncode == 0 else None,
+            conflict_files=tuple(last_conflicts),
+            detail=f"merge conflict integrating {pr_id}",
+        )
+
+    final_head = head_of(worktree)
+    tree = run_git(["rev-parse", f"{final_head}^{{tree}}"], worktree, check=False)
+    return IntegrationResult(
+        ok=True,
+        states=tuple(states),
+        worktree=worktree,
+        head_sha=final_head,
+        tree_sha=tree.stdout.strip() if tree.returncode == 0 else None,
+        conflict_files=(),
+        detail="",
+    )
+
+
+def export_ref(repo: Path, name: str, commit: str) -> str:
+    """Record the verified candidate as a local ref (never pushed, never upstream)."""
+    full = name if name.startswith("refs/") else f"refs/rco/{name}"
+    run_git(["update-ref", full, commit], repo)
+    return full
+
+
+def export_bundle(repo: Path, destination: Path, ref: str) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    run_git(["bundle", "create", str(destination), ref], repo)
+    return destination

@@ -1,0 +1,255 @@
+"""Typed, serializable domain contracts.
+
+Everything the optimizer, the integration engine and the reporting layer exchange is defined
+here. Nothing in this module touches Git, containers, SQLite or the CLI.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+SCHEMA_VERSION = 1
+
+
+class Outcome(StrEnum):
+    """Verification outcome of one ordered candidate."""
+
+    PASS = "PASS"
+    MERGE_CONFLICT = "MERGE_CONFLICT"
+    BUILD_FAILURE = "BUILD_FAILURE"
+    TEST_FAILURE = "TEST_FAILURE"
+    TIMEOUT = "TIMEOUT"
+    INFRASTRUCTURE_FAILURE = "INFRASTRUCTURE_FAILURE"
+    FLAKY = "FLAKY"
+    UNRESOLVED = "UNRESOLVED"
+
+
+#: Failures that are evidence about the candidate itself. Only these may inform a proof.
+CONCLUSIVE_FAILURES = frozenset(
+    {Outcome.MERGE_CONFLICT, Outcome.BUILD_FAILURE, Outcome.TEST_FAILURE}
+)
+
+#: Outcomes that must never be treated as evidence of infeasibility.
+INCONCLUSIVE_OUTCOMES = frozenset(
+    {Outcome.TIMEOUT, Outcome.INFRASTRUCTURE_FAILURE, Outcome.FLAKY, Outcome.UNRESOLVED}
+)
+
+
+class Status(StrEnum):
+    """Search status, reported separately from verification outcome."""
+
+    OPTIMAL = "OPTIMAL"
+    FEASIBLE = "FEASIBLE"
+    BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
+    INFEASIBLE = "INFEASIBLE"
+    UNKNOWN = "UNKNOWN"
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+def digest(payload: Any) -> str:
+    """Stable SHA-256 over a JSON-serializable payload."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PullRequest:
+    """One candidate change, pinned to an immutable commit."""
+
+    id: str
+    ref: str
+    sha: str
+    title: str = ""
+    changed_files: tuple[str, ...] = ()
+    changed_lines: int = 0
+    draft: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "ref": self.ref,
+            "sha": self.sha,
+            "title": self.title,
+            "changed_files": list(self.changed_files),
+            "changed_lines": self.changed_lines,
+            "draft": self.draft,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Exclusion:
+    """A PR that is known but not part of the search population."""
+
+    id: str
+    ref: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "ref": self.ref, "reason": self.reason}
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    """Immutable view of a repository at a pinned base commit."""
+
+    repo_path: str
+    repo_identity: str
+    base_ref: str
+    base_sha: str
+    prs: tuple[PullRequest, ...]
+    total_open_prs: int
+    git_version: str
+    created_at: str = field(default_factory=utc_now)
+    excluded: tuple[Exclusion, ...] = ()
+    schema_version: int = SCHEMA_VERSION
+
+    @property
+    def by_id(self) -> dict[str, PullRequest]:
+        return {pr.id: pr for pr in self.prs}
+
+    @property
+    def canonical_ids(self) -> tuple[str, ...]:
+        """Canonical, documented order: manifest order (provider order, then id)."""
+        return tuple(pr.id for pr in self.prs)
+
+    def canonical(self, ids: Any) -> tuple[str, ...]:
+        """Sort a subset into canonical order."""
+        rank = {pr_id: index for index, pr_id in enumerate(self.canonical_ids)}
+        unique = sorted(set(ids), key=lambda candidate: rank.get(candidate, len(rank)))
+        unknown = [candidate for candidate in unique if candidate not in rank]
+        if unknown:
+            raise KeyError(f"unknown PR ids: {unknown}")
+        return tuple(unique)
+
+    def snapshot_digest(self) -> str:
+        return digest(
+            {
+                "base_sha": self.base_sha,
+                "prs": [(pr.id, pr.sha) for pr in self.prs],
+                "schema_version": self.schema_version,
+            }
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "repo_path": self.repo_path,
+            "repo_identity": self.repo_identity,
+            "base_ref": self.base_ref,
+            "base_sha": self.base_sha,
+            "total_open_prs": self.total_open_prs,
+            "git_version": self.git_version,
+            "created_at": self.created_at,
+            "prs": [pr.to_dict() for pr in self.prs],
+            "excluded": [item.to_dict() for item in self.excluded],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> Snapshot:
+        return cls(
+            repo_path=payload["repo_path"],
+            repo_identity=payload["repo_identity"],
+            base_ref=payload["base_ref"],
+            base_sha=payload["base_sha"],
+            total_open_prs=payload["total_open_prs"],
+            git_version=payload["git_version"],
+            created_at=payload["created_at"],
+            prs=tuple(
+                PullRequest(
+                    id=item["id"],
+                    ref=item["ref"],
+                    sha=item["sha"],
+                    title=item.get("title", ""),
+                    changed_files=tuple(item.get("changed_files", ())),
+                    changed_lines=item.get("changed_lines", 0),
+                    draft=item.get("draft", False),
+                )
+                for item in payload["prs"]
+            ),
+            excluded=tuple(
+                Exclusion(id=item["id"], ref=item["ref"], reason=item["reason"])
+                for item in payload.get("excluded", ())
+            ),
+            schema_version=payload.get("schema_version", SCHEMA_VERSION),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    """An ordered sequence of PR identities."""
+
+    ordered_ids: tuple[str, ...]
+
+    def key(self) -> str:
+        return "|".join(self.ordered_ids) if self.ordered_ids else "<empty>"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"ordered_ids": list(self.ordered_ids), "key": self.key()}
+
+
+@dataclass(frozen=True, slots=True)
+class StepResult:
+    name: str
+    category: str
+    command: str
+    exit_code: int | None
+    duration_ms: int
+    log_tail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "category": self.category,
+            "command": self.command,
+            "exit_code": self.exit_code,
+            "duration_ms": self.duration_ms,
+            "log_tail": self.log_tail,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Evaluation:
+    """The result of integrating and verifying one ordered candidate."""
+
+    candidate: Candidate
+    outcome: Outcome
+    duration_ms: int
+    from_cache: bool = False
+    attempt: int = 1
+    merge_states: tuple[dict[str, Any], ...] = ()
+    steps: tuple[StepResult, ...] = ()
+    tree_sha: str | None = None
+    result_sha: str | None = None
+    detail: str = ""
+    worktree: str | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.outcome is Outcome.PASS
+
+    @property
+    def conclusive_failure(self) -> bool:
+        return self.outcome in CONCLUSIVE_FAILURES
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "candidate": self.candidate.to_dict(),
+            "outcome": str(self.outcome),
+            "duration_ms": self.duration_ms,
+            "from_cache": self.from_cache,
+            "attempt": self.attempt,
+            "merge_states": list(self.merge_states),
+            "steps": [step.to_dict() for step in self.steps],
+            "tree_sha": self.tree_sha,
+            "result_sha": self.result_sha,
+            "detail": self.detail,
+            "worktree": self.worktree,
+        }

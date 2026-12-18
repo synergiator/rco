@@ -1,0 +1,176 @@
+"""Declared run configuration: verification policy, ordering policy, resources, budgets.
+
+The configuration is part of the problem definition, never an implementation detail. It is
+loaded once, validated, and recorded verbatim in every report and cache identity.
+"""
+
+from __future__ import annotations
+
+import os
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from rco.models import digest
+
+CONFIG_VERSION = 1
+
+
+class VerificationPolicy(StrEnum):
+    """Which integration states must pass the gates."""
+
+    FINAL = "final"
+    INCREMENTAL = "incremental"
+
+
+class OrderingPolicy(StrEnum):
+    CANONICAL = "canonical"
+    PERMUTATION = "permutation"
+
+
+class SearchMode(StrEnum):
+    EXACT = "exact"
+    BUDGETED = "budgeted"
+
+
+class Backend(StrEnum):
+    """Where verification commands execute."""
+
+    LOCAL = "local"
+    CONTAINER = "container"
+
+
+class RepositoryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base: str = "main"
+    include_drafts: bool = False
+    exclude: list[str] = Field(default_factory=list)
+    include: list[str] = Field(default_factory=list)
+
+
+class VerificationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    policy: VerificationPolicy = VerificationPolicy.FINAL
+    backend: Backend = Backend.LOCAL
+    image: str | None = None
+    image_digest: str | None = None
+    setup: list[str] = Field(default_factory=list)
+    build: list[str] = Field(default_factory=list)
+    test: list[str] = Field(default_factory=list)
+    timeout_seconds: int = 600
+    attempts: int = Field(default=1, ge=1, le=5)
+    env: dict[str, str] = Field(default_factory=dict)
+    retain_worktree: bool = False
+
+    @model_validator(mode="after")
+    def _container_needs_image(self) -> VerificationConfig:
+        if self.backend is Backend.CONTAINER and not self.image:
+            raise ValueError("verification.backend=container requires verification.image")
+        return self
+
+    @property
+    def has_gates(self) -> bool:
+        return bool(self.setup or self.build or self.test)
+
+
+class OptimizationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: SearchMode = SearchMode.BUDGETED
+    ordering: OrderingPolicy = OrderingPolicy.CANONICAL
+    workers: int = Field(default=4, ge=1, le=256)
+    max_evaluations: int | None = Field(default=1000, ge=1)
+    #: Guard against factorial blowup in permutation mode (max subset size to permute).
+    max_permutation_size: int = Field(default=6, ge=1, le=10)
+    #: Maximum number of ordered candidates enumerated per subset in permutation mode.
+    max_permutations_per_subset: int = Field(default=8, ge=1)
+    #: Guard for exhaustive reference search (2**K combinations).
+    exhaustive_limit: int = Field(default=16, ge=1, le=24)
+    wall_clock_seconds: int | None = Field(default=None, ge=1)
+    seed: int = 20260101
+    #: Optional static relations (from a benchmark oracle, a manifest, or human knowledge).
+    relations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ResourceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cpu_per_worker: float = Field(default=1.0, gt=0)
+    memory_mb_per_worker: int = Field(default=2048, ge=64)
+    network: bool = False
+
+
+class RunConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = CONFIG_VERSION
+    repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
+    verification: VerificationConfig = Field(default_factory=VerificationConfig)
+    optimization: OptimizationConfig = Field(default_factory=OptimizationConfig)
+    resources: ResourceConfig = Field(default_factory=ResourceConfig)
+
+    @field_validator("version")
+    @classmethod
+    def _version_supported(cls, value: int) -> int:
+        if value != CONFIG_VERSION:
+            raise ValueError(f"unsupported config version {value}")
+        return value
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+    def config_digest(self) -> str:
+        """Digest over the semantics that change verification or search outcomes."""
+        payload = self.to_dict()
+        return digest(payload)
+
+    def environment_digest(self) -> str:
+        """Identity of the verification environment, separate from the search config."""
+        verification = self.verification
+        return digest(
+            {
+                "backend": str(verification.backend),
+                "image": verification.image,
+                "image_digest": verification.image_digest,
+                "setup": verification.setup,
+                "build": verification.build,
+                "test": verification.test,
+                "env": verification.env,
+                "network": self.resources.network,
+            }
+        )
+
+
+class ConfigError(ValueError):
+    """Configuration is unusable; the caller must stop rather than substitute a no-op."""
+
+
+KNOWN_TOP_LEVEL = {"version", "repository", "verification", "optimization", "resources"}
+
+
+def load_config(path: str | os.PathLike[str] | None) -> RunConfig:
+    """Load a YAML configuration, or defaults when no path is given."""
+    if path is None:
+        return RunConfig()
+    config_path = Path(path)
+    if not config_path.is_file():
+        raise ConfigError(f"configuration file not found: {config_path}")
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:  # pragma: no cover - exercised via CLI error path
+        raise ConfigError(f"invalid YAML in {config_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"configuration root must be a mapping: {config_path}")
+    unknown = set(raw) - KNOWN_TOP_LEVEL
+    if unknown:
+        raise ConfigError(f"unknown configuration keys: {sorted(unknown)}")
+    try:
+        return RunConfig.model_validate(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid configuration {config_path}: {exc}") from exc
+

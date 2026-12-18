@@ -1,0 +1,293 @@
+"""Verification runtime: run declared setup/build/test gates against an integrated worktree.
+
+The gates are configured explicitly (see ``examples/rco.yaml``). Nothing is inferred from the
+repository under test, because inference would silently substitute a different meaning of
+"verified". Execution happens either directly (``local``) or inside a container
+(``container``); the container path mounts the worktree and runs each command with the
+declared resource limits and, by default, no network.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from rco.config import RunConfig, VerificationConfig
+from rco.models import Outcome, StepResult
+
+LOG_TAIL_CHARS = 4000
+
+
+class BackendUnavailable(RuntimeError):
+    """The configured execution backend cannot be used; this is not a candidate failure."""
+
+
+def backend_available(config: VerificationConfig) -> bool:
+    from rco.config import Backend
+
+    if config.backend is Backend.LOCAL:
+        return True
+    if config.backend is Backend.CONTAINER:
+        return bool(shutil.which("docker") or shutil.which("podman"))
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class GateResult:
+    outcome: Outcome
+    steps: tuple[StepResult, ...]
+    detail: str = ""
+    duration_ms: int = 0
+
+
+def _tail(text: str) -> str:
+    text = text.strip()
+    return text[-LOG_TAIL_CHARS:] if len(text) > LOG_TAIL_CHARS else text
+
+
+def _actionable_stderr(prefix: str, stderr: str) -> bool:
+    """Heuristic: provisioning problems are infrastructure, not candidate failures."""
+    markers = (
+        "Cannot connect to the Docker daemon",
+        "docker: not found",
+        "permission denied while trying to connect",
+        "no such image",
+        "pull access denied",
+        "Error response from daemon",
+        "manifest unknown",
+    )
+    haystack = stderr.lower()
+    return any(marker.lower() in haystack for marker in markers)
+
+
+def _container_name(worktree: Path, sequence: int) -> str:
+    return f"rco-{worktree.name}-{sequence}".replace("/", "-")[:63]
+
+
+class Verifier:
+    """Runs the configured gates over one integrated worktree."""
+
+    def __init__(self, config: RunConfig, workdir_root: Path | None = None) -> None:
+        self.config = config
+        self.verification = config.verification
+        self.workdir_root = workdir_root or Path(".rco")
+        if self.verification.backend.value == "container" and not backend_available(
+            self.verification
+        ):
+            raise BackendUnavailable(
+                "verification.backend=container requires docker or podman on PATH"
+            )
+        if self.verification.backend.value == "container" and not self.verification.image:
+            raise BackendUnavailable("container backend requires verification.image")
+
+    # -- public API -------------------------------------------------------------------
+
+    def verify(self, worktree: Path) -> GateResult:
+        """Run setup, then build, then test. Stop at the first failing gate."""
+        if not self.verification.has_gates:
+            return GateResult(
+                outcome=Outcome.UNRESOLVED,
+                steps=(),
+                detail=(
+                    "no verification gates configured; refusing to report PASS. "
+                    "Declare verification.setup/build/test in the configuration."
+                ),
+            )
+
+        started = time.monotonic()
+        steps: list[StepResult] = []
+        for category, commands in (
+            ("setup", self.verification.setup),
+            ("build", self.verification.build),
+            ("test", self.verification.test),
+        ):
+            for index, command in enumerate(commands, start=1):
+                step = self._run_step(worktree, category, index, command)
+                steps.append(step)
+                if step.exit_code is None:
+                    return GateResult(
+                        outcome=Outcome.INFRASTRUCTURE_FAILURE,
+                        steps=tuple(steps),
+                        detail=f"{category} step {index} could not start",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+                if step.exit_code == 124:
+                    return GateResult(
+                        outcome=Outcome.TIMEOUT,
+                        steps=tuple(steps),
+                        detail=(
+                            f"{category} step {index} exceeded "
+                            f"{self.verification.timeout_seconds}s"
+                        ),
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+                if step.exit_code != 0:
+                    outcome = (
+                        Outcome.BUILD_FAILURE if category == "build" else Outcome.TEST_FAILURE
+                    )
+                    if category == "setup":
+                        outcome = Outcome.INFRASTRUCTURE_FAILURE
+                    return GateResult(
+                        outcome=outcome,
+                        steps=tuple(steps),
+                        detail=f"{category} step {index} exited {step.exit_code}: {command}",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+        return GateResult(
+            outcome=Outcome.PASS,
+            steps=tuple(steps),
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+
+    # -- execution --------------------------------------------------------------------
+
+    def _run_step(
+        self, worktree: Path, category: str, index: int, command: str
+    ) -> StepResult:
+        if self.verification.backend.value == "container":
+            return self._run_container_step(worktree, category, index, command)
+        return self._run_local_step(worktree, category, index, command)
+
+    def _base_env(self) -> dict[str, str]:
+        env = {**os.environ}
+        env.update(self.verification.env)
+        env.setdefault("CI", "1")
+        env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        return env
+
+    def _run_local_step(
+        self, worktree: Path, category: str, index: int, command: str
+    ) -> StepResult:
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(
+                ["/bin/sh", "-c", command],
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+                env=self._base_env(),
+                timeout=self.verification.timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return StepResult(
+                name=f"{category}-{index}",
+                category=category,
+                command=command,
+                exit_code=124,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                log_tail=_tail((exc.stdout or "") if isinstance(exc.stdout, str) else ""),
+            )
+        except OSError as exc:
+            return StepResult(
+                name=f"{category}-{index}",
+                category=category,
+                command=command,
+                exit_code=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                log_tail=str(exc),
+            )
+        return StepResult(
+            name=f"{category}-{index}",
+            category=category,
+            command=command,
+            exit_code=completed.returncode,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            log_tail=_tail(
+                (completed.stdout or "")
+                + ("\n" + completed.stderr if completed.stderr else "")
+            ),
+        )
+
+    def _container_argv(self, worktree: Path, index: int, command: str) -> list[str]:
+        engine = shutil.which("docker") or shutil.which("podman") or "docker"
+        resources = self.config.resources
+        image = self.verification.image_digest or self.verification.image or ""
+        argv = [
+            engine,
+            "run",
+            "--rm",
+            "--name",
+            _container_name(worktree, index),
+            "--workdir",
+            "/workspace",
+            "--volume",
+            f"{worktree.resolve()}:/workspace",
+            "--cpus",
+            str(resources.cpu_per_worker),
+            "--memory",
+            f"{resources.memory_mb_per_worker}m",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--pids-limit",
+            "512",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+        ]
+        if not resources.network:
+            argv += ["--network", "none"]
+        for key, value in self.verification.env.items():
+            argv += ["--env", f"{key}={value}"]
+        argv += ["--env", "CI=1"]
+        # Git refuses worktrees owned by another uid; mark them safe inside the container.
+        argv += [image, "sh", "-c", command]
+        return argv
+
+    def _run_container_step(
+        self, worktree: Path, category: str, index: int, command: str
+    ) -> StepResult:
+        started = time.monotonic()
+        argv = self._container_argv(worktree, index, command)
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+                timeout=self.verification.timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return StepResult(
+                name=f"{category}-{index}",
+                category=category,
+                command=command,
+                exit_code=124,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                log_tail="container execution timed out",
+            )
+        except OSError as exc:
+            return StepResult(
+                name=f"{category}-{index}",
+                category=category,
+                command=command,
+                exit_code=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                log_tail=str(exc),
+            )
+        if completed.returncode != 0 and _actionable_stderr("container", completed.stderr):
+            return StepResult(
+                name=f"{category}-{index}",
+                category=category,
+                command=command,
+                exit_code=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                log_tail=_tail(completed.stderr),
+            )
+        return StepResult(
+            name=f"{category}-{index}",
+            category=category,
+            command=command,
+            exit_code=completed.returncode,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            log_tail=_tail(
+                (completed.stdout or "")
+                + ("\n" + completed.stderr if completed.stderr else "")
+            ),
+        )

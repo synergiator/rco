@@ -1,24 +1,36 @@
-# Target configuration contract. Illustrative Python project only.
 version: 1
 repository:
   base: main
   include_drafts: false
+  include: []
+  exclude: []
 verification:
   policy: final
-  image: python:3.12-slim # resolve and record digest at run time
-  setup:
-    - 'python -m pip install -e ".[test]"'
+  backend: local
+  # Pinned digest is required for a reproducible cache identity in the container backend.
+  # image: python:3.12-slim
+  # image_digest: sha256:0000...
+  setup: []
   build:
-    - python -m compileall src
+    - python -m compileall -q src
   test:
     - python -m pytest -q
   timeout_seconds: 600
+  attempts: 1
+  env:
+    CI: "1"
+  retain_worktree: false
 optimization:
   mode: budgeted
   ordering: canonical
-  workers: 16
+  workers: 4
   max_evaluations: 1000
-  seed: 42
+  max_permutation_size: 6
+  max_permutations_per_subset: 8
+  exhaustive_limit: 16
+  wall_clock_seconds: null
+  seed: 20260101
+  relations: []
 resources:
   cpu_per_worker: 2
   memory_mb_per_worker: 4096

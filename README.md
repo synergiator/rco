@@ -1,30 +1,155 @@
 # RCO — Release Candidate Optimizer
 
-Deterministic, language-agnostic discovery of the largest verified subset of concurrent pull requests, under a declared merge and verification policy. Intended repository: `synergiator/rco`.
+Deterministic, language-agnostic discovery of the largest verified subset of concurrent pull
+requests, under a declared merge and verification policy.
 
-This is an **initial scaffold**, not a working optimizer. The technical specification is in `docs/`. Start with [AGENTS.md](AGENTS.md).
+**The problem.** A repository with many open PRs has a combinatorial question that no merge
+queue answers: *which set of these PRs can be shipped together, right now, verified?* The
+obvious intuitions all fail. Two PRs that each pass can break each other. A failing pair can be
+repaired by adding a third PR. Two orders of the same set can differ in outcome. RCO searches
+that space, verifies every claim by actually merging and running the declared gates, and
+reports **honest bounds** rather than an asserted optimum.
 
-## Bootstrap
+Status: **milestone 1 complete** — a working vertical slice. See
+[implementation status](docs/10-implementation-status.md) for exactly what works, what is
+deliberately absent, and the measured results.
 
-Prerequisites: Linux, Python 3.12+, Git (prefer >= 2.38), uv, and a Docker-compatible isolated execution backend for future verification.
+## What it does
+
+```sh
+# What is in this repository, and can it be verified at all?
+rco inspect --repo /path/to/repo --config rco.yaml
+
+# Find the largest verified release candidate.
+rco optimize --repo /path/to/repo --config rco.yaml --mode budgeted --workers 8
+
+# Verify one specific ordered candidate, independently of any search.
+rco verify --repo /path/to/repo --config rco.yaml --candidate 12,7,31
+```
+
+Each run produces `report.json` and `report.md` plus a SQLite evidence cache, and exports the
+freshly verified commit as a local Git ref (`refs/rco/verified/...`). Nothing is pushed, no
+upstream branch is touched, and the source repository's working tree is never modified.
+
+## The five ideas that make it correct
+
+1. **Feasibility is not monotone.** A failing subset does not exclude its supersets, and two
+   failing PRs can succeed together. RCO never prunes a superset from a failing subset.
+2. **Evidence is scoped.** A conclusive failure under canonical ordering excludes *that exact
+   assignment*, expressed as a no-good `Σ(1−x_i for i∈S) + Σ x_i for i∉S ≥ 1`. Nothing wider.
+3. **Inconclusive is not infeasible.** `TIMEOUT`, `INFRASTRUCTURE_FAILURE`, `FLAKY` and
+   `UNRESOLVED` never support a proof.
+4. **Search status is separate from verification.** `OPTIMAL` requires a sound proof within the
+   declared policy; a verified incumbent without such a proof is `FEASIBLE` with a certified
+   gap. An unverified candidate is never exported as `PASS`.
+5. **The base must pass first.** A failing base blocks optimization instead of producing an
+   optimistic result.
+
+## Installation
+
+Prerequisites: Linux, Python 3.12+, Git, [uv](https://docs.astral.sh/uv/). A Docker-compatible
+backend is needed only for `verification.backend: container`.
 
 ```sh
 uv sync --group dev
 uv run rco --help
-uv run rco --version
 uv run pytest
 uv run ruff check .
+uv run python examples/demo.py   # end-to-end demo, six PRs, four interaction types
 ```
 
-The bootstrap CLI currently exposes help and version only. The following is the **target interface**, to be implemented:
+## Configuration
 
-```sh
-rco optimize --repo https://github.com/OWNER/REPO --base main \
-  --config examples/rco.yaml --mode budgeted --workers 16 --max-evaluations 1000
+Verification is *declared*, never inferred. RCO will not report `PASS` because it guessed a
+test command — an empty gate list produces `UNRESOLVED`.
+
+```yaml
+version: 1
+repository:
+  base: main
+  include_drafts: false
+verification:
+  policy: final                 # final | incremental
+  backend: local                # local | container
+  image: python:3.12-slim       # container backend only
+  image_digest: sha256:...      # pin for reproducible cache identity
+  setup: []
+  build: ['python -m compileall -q src']
+  test:  ['python -m pytest -q']
+  timeout_seconds: 600
+  attempts: 2                   # >1 detects flaky gates
+optimization:
+  mode: budgeted                # exact | budgeted
+  ordering: canonical           # canonical | permutation
+  workers: 8
+  max_evaluations: 1000
+  seed: 20260101
+  relations:                    # declared problem constraints, not heuristics
+    - {kind: incompatible, prs: ['12', '31']}
+    - {kind: depends_on, prs: ['31', '12']}
+resources:
+  cpu_per_worker: 2
+  memory_mb_per_worker: 4096
+  network: false
 ```
 
-See [the roadmap](docs/08-roadmap.md) for milestones and [benchmark protocol](docs/07-benchmarks.md) for the evaluation plan. The sample configuration is illustrative, not an automatic verification recipe for arbitrary repositories.
+Candidate PRs come from `refs/heads/pr/<id>` in a local repository. Relations accept
+`must_include`, `must_exclude`, `incompatible`, `depends_on` and `group`.
 
-## Initial setup decisions
+## Results from the synthetic fixtures
 
-The dependency lock is intentionally not fabricated: run `uv lock` with registry access, then commit `uv.lock`. Runtime dependencies are added when implemented. An OSS license has not yet been selected; choose one before public distribution. The Dockerfile packages the CLI, not an isolated verification worker.
+Every case below is a real Git repository with real merges and real test runs; the assertions
+are in `tests/test_integration.py`.
+
+| Fixture | Interaction | Selected | Status |
+| --- | --- | --- | --- |
+| all-compatible | none | 3 of 3 | `OPTIMAL` |
+| textual-conflict | two PRs edit the same line | 2 of 3 | `OPTIMAL` |
+| semantic-conflict | merge clean, cross-module invariant broken | 1 of 2 | `OPTIMAL` |
+| non-monotonic-repair | `{1,2}` fails, `{1,2,3}` passes | 3 of 3 | `OPTIMAL` |
+| jointly-green | each PR fails alone, both pass together | 2 of 2 | `OPTIMAL` |
+| order-dependent | rename then consume | 2 of 2 | `OPTIMAL` |
+| one-broken | a PR that fails its own gates | 1 of 2 | `OPTIMAL` |
+
+The non-monotonic and jointly-green cases are the ones a pairwise-only MIS model gets wrong.
+
+## Design
+
+```
+provider → immutable snapshot → optimizer → scheduler → isolated Git merge
+        → verification → evidence/cache → optimizer → verified RC + report
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `models.py` | typed contracts: `Snapshot`, `PullRequest`, `Candidate`, `Evaluation`, `Outcome`, `Status` |
+| `config.py` | declared policy, validation, config and environment digests |
+| `git_ops.py` | snapshot pinning, worktree isolation, ordered integration, ref/bundle export |
+| `verification.py` | declared gates, local and container backends, outcome classification |
+| `optimization.py` | relations, bounds, greedy baselines, exhaustive reference, adaptive search |
+| `store.py` | SQLite evidence cache and run persistence with composite cache identity |
+| `runner.py` | orchestration, fresh re-verification, report building and rendering |
+| `cli.py` | `inspect`, `optimize`, `verify`, `resume`, `report` |
+
+Further reading: [formal model](docs/01-formal-model.md),
+[architecture](docs/02-architecture.md), [git integration](docs/03-git-integration.md),
+[verification](docs/04-verification.md), [optimization](docs/05-optimization.md),
+[runtime state](docs/06-runtime-state.md), [benchmarks](docs/07-benchmarks.md),
+[roadmap](docs/08-roadmap.md), [references](docs/09-references.md),
+[implementation status](docs/10-implementation-status.md).
+
+## Safety
+
+PR code is untrusted. The container backend runs gates with `--network none`, dropped
+capabilities, `no-new-privileges`, PID/CPU/memory limits and a bind-mounted worktree only.
+Ordinary container isolation is not a complete hostile-code boundary; run it on disposable
+workers. Verification never invokes repository CI scripts or Git hooks.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Decisions
+
+Design decisions and the cost each accepts are recorded in
+[docs/11-decisions.md](docs/11-decisions.md).
