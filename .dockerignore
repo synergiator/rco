@@ -1,0 +1,8 @@
+.git
+.venv
+.rco
+benchmark-data
+benchmark-results
+__pycache__
+.pytest_cache
+.ruff_cache

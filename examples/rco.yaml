@@ -1,0 +1,25 @@
+# Target configuration contract. Illustrative Python project only.
+version: 1
+repository:
+  base: main
+  include_drafts: false
+verification:
+  policy: final
+  image: python:3.12-slim # resolve and record digest at run time
+  setup:
+    - 'python -m pip install -e ".[test]"'
+  build:
+    - python -m compileall src
+  test:
+    - python -m pytest -q
+  timeout_seconds: 600
+optimization:
+  mode: budgeted
+  ordering: canonical
+  workers: 16
+  max_evaluations: 1000
+  seed: 42
+resources:
+  cpu_per_worker: 2
+  memory_mb_per_worker: 4096
+  network: false

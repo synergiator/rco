@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rco"
+version = "0.1.0.dev0"
+description = "Deterministic release candidate optimization (initial scaffold)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+rco = "rco.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.9"]
+# Install runtime libraries when their corresponding milestone is implemented.
+# Planned: pydantic, PyYAML, ortools; argparse is in the standard library.
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rco"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
