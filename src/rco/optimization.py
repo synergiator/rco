@@ -166,11 +166,17 @@ class SearchResult:
 # --------------------------------------------------------------------------------------
 
 
-def permutations_of(ids: Sequence[str], budget: int, seed: int) -> list[tuple[str, ...]]:
-    """Deterministic list of orderings to try for one subset (canonical order first)."""
+def permutations_of(
+    ids: Sequence[str], budget: int, seed: int, max_size: int = 6
+) -> list[tuple[str, ...]]:
+    """Deterministic list of orderings to try for one subset (canonical order first).
+
+    Permuting a large subset is factorial, so the guard ``max_size`` keeps the canonical order
+    only when the subset is too large to permute within the declared guard.
+    """
     base = tuple(ids)
     orders: list[tuple[str, ...]] = [base]
-    if budget <= 1 or len(ids) <= 1:
+    if budget <= 1 or len(ids) <= 1 or len(ids) > max_size:
         return orders
     rest = sorted({order for order in itertools.permutations(ids)} - {base})
     rng = random.Random(f"{seed}:{'|'.join(ids)}")
@@ -195,7 +201,10 @@ def order_candidates(
     unadmissible = [
         order
         for order in permutations_of(
-            canonical, config.optimization.max_permutations_per_subset, config.optimization.seed
+            canonical,
+            config.optimization.max_permutations_per_subset,
+            config.optimization.seed,
+            config.optimization.max_permutation_size,
         )
         if relations.admissible(order)
     ]
@@ -306,6 +315,10 @@ def exhaustive_search(
     failing subset never excludes its supersets: every size is enumerated. The first passing
     candidate found is optimal because all larger sizes were already covered, and INFEASIBLE is
     claimed only when the whole space produced conclusive failures.
+
+    Under ``permutation`` ordering each subset contributes the orders allowed by
+    ``max_permutations_per_subset`` and ``max_permutation_size``; the resulting optimality claim
+    is therefore exactness over *that sampled order space*, not over all permutations.
     """
     canonical = snapshot.canonical(ids)
     n = len(canonical)
@@ -316,11 +329,13 @@ def exhaustive_search(
     result = SearchResult(status=Status.UNKNOWN, upper_bound=n)
     inconclusive = False
     for size in range(n, 0, -1):
-        level = [
-            snapshot.canonical(subset)
-            for subset in itertools.combinations(canonical, size)
-            if relations.admissible(subset)
-        ]
+        level: list[tuple[str, ...]] = []
+        for subset in itertools.combinations(canonical, size):
+            if not relations.admissible(subset):
+                continue
+            # Under permutation ordering every explored order of the subset is a distinct
+            # candidate; under canonical ordering there is exactly one.
+            level.extend(order_candidates(subset, snapshot, config, relations))
         if not level:
             continue
         # Level-synchronous: the whole cardinality level is evaluated as one ordered batch.

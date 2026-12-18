@@ -31,11 +31,15 @@ class RunError(RuntimeError):
 
 
 def _resolve_repo_path(repo: str) -> Path:
-    """Accept a local path, a file URL, or a GitHub ``https`` URL (cloned to the cache)."""
+    """Resolve a local repository path.
+
+    Remote URLs are rejected explicitly: milestone 1 cannot pin a network snapshot
+    reproducibly, and silently cloning something unverifiable would be worse than failing.
+    """
     candidate = Path(repo).expanduser()
     if candidate.is_dir():
         return candidate.resolve()
-    if repo.startswith(("http://", "https://", "git@", "ssh://")):
+    if repo.startswith(("http://", "https://", "git@", "ssh://", "file://")):
         raise RunError(
             f"provider ingestion for {repo} is not implemented in milestone 1; "
             "clone it locally and pass the path instead"
@@ -299,6 +303,14 @@ def build_report(
 ) -> dict[str, Any]:
     selected = list(result.selected)
     selected_set = set(selected)
+    notes = list(result.notes)
+    if config.optimization.ordering.value == "permutation":
+        notes.append(
+            "permutation ordering explored at most "
+            f"{config.optimization.max_permutations_per_subset} orders per subset (subsets above "
+            f"{config.optimization.max_permutation_size} PRs use canonical order only); any "
+            "optimality claim is exact over that sampled order space, not over all permutations"
+        )
     excluded = [
         {
             "id": pr.id,
@@ -354,7 +366,7 @@ def build_report(
             "certified_absolute_gap": result.certified_gap,
             "certified_relative_gap_percent": result.relative_gap_percent,
             "reason": result.reason,
-            "notes": result.notes,
+            "notes": notes,
             "proofs": result.proofs,
             "budget_exhausted": result.exhausted,
         },

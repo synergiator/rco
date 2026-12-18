@@ -350,6 +350,50 @@ def test_permutation_ordering_explores_multiple_orderings():
     assert result.incumbent.candidate.ordered_ids == ("1", "2")
 
 
+def test_exact_mode_explores_orders_under_permutation_policy():
+    """Canonical exactness is not permutation-global: the reference must try other orders."""
+    ids = ["1", "2", "3"]
+    snapshot = snapshot_of(ids)
+    # Only a non-canonical order of {1,3} passes, and {1,2,3} never passes in any sampled order.
+    oracle = Oracle(feasible=set(), order_sensitive={("3", "1"): Outcome.PASS})
+    config = RunConfig.model_validate(
+        {
+            "optimization": {
+                "mode": "exact",
+                "ordering": "permutation",
+                "max_permutations_per_subset": 6,
+            }
+        }
+    )
+    result = exhaustive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        evaluate=oracle,
+        relations=Relations(),
+    )
+    assert result.status is Status.OPTIMAL
+    assert result.lower_bound == 2
+    assert result.incumbent is not None
+    assert result.incumbent.candidate.ordered_ids == ("3", "1")
+
+
+def test_canonical_exact_mode_cannot_see_order_dependence():
+    """The same oracle under canonical ordering cannot find the passing order: that is the point."""
+    ids = ["1", "2", "3"]
+    snapshot = snapshot_of(ids)
+    oracle = Oracle(feasible=set(), order_sensitive={("3", "1"): Outcome.PASS})
+    result = exhaustive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=RunConfig.model_validate({"optimization": {"mode": "exact"}}),
+        evaluate=oracle,
+        relations=Relations(),
+    )
+    assert result.status is Status.INFEASIBLE
+    assert ("3", "1") not in oracle.calls
+
+
 def _families() -> Iterator[set[frozenset[str]]]:
     yield set()
     yield {frozenset({"1", "2", "3"})}

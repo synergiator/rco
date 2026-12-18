@@ -55,13 +55,14 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **110 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
-integration (`test_integration.py`), runtime behaviour (`test_runtime.py`) and property tests
-against the exhaustive reference (`test_properties.py`).
+Test suite: **116 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
+integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container backend
+(`test_container.py`, skipped without an engine) and property tests against the exhaustive
+reference (`test_properties.py`).
 
 ```
 $ uv run pytest -q
-110 passed in 23.43s
+116 passed in 25.63s
 
 $ uv run ruff check .
 All checks passed!
@@ -81,7 +82,8 @@ optimum, and on 4-PR instances with a generous budget it matches it exactly in a
 
 ## Known limitations
 
-1. **No GitHub ingestion yet.** Local repositories only.
+1. **No GitHub ingestion yet.** Local repositories only. A remote URL fails with an explicit
+   message instead of cloning something it cannot pin reproducibly.
 2. **Upper bounds are weak.** Matching-based, not solver-derived; expect a certified gap on
    instances with many independent PRs.
 3. **No repair of a failing base**, by design (`docs/01-formal-model.md` lists it as opt-in and

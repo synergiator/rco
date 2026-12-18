@@ -164,6 +164,12 @@ def test_permutations_are_deterministic_and_bounded():
     assert len(first) == 4
 
 
+def test_permutation_size_guard_falls_back_to_canonical():
+    ids = ["1", "2", "3", "4"]
+    assert permutations_of(ids, 8, 7, max_size=3) == [("1", "2", "3", "4")]
+    assert len(permutations_of(ids, 8, 7, max_size=4)) > 1
+
+
 # -- baselines against an in-memory oracle -------------------------------------------
 
 
