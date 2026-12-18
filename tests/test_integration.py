@@ -29,6 +29,7 @@ def config_for(
     mode: str = "budgeted",
     relations: list[dict] | None = None,
     workers: int = 1,
+    optimization: dict | None = None,
     **verification,
 ) -> RunConfig:
     return RunConfig.model_validate(
@@ -44,6 +45,7 @@ def config_for(
                 "mode": mode,
                 "workers": workers,
                 "relations": relations or [],
+                **(optimization or {}),
             },
         }
     )
@@ -469,6 +471,55 @@ def test_report_contains_the_declared_output_contract(repo_factory, tmp_path):
     assert {"candidate_evaluations", "cache_hits", "test_executions"} <= set(report["accounting"])
     assert {"verification", "ordering"} <= set(report["policies"])
     assert isinstance(report["release_candidate"]["result_sha"], str)
+
+
+def test_ordering_policy_changes_the_optimum_on_real_git(repo_factory, tmp_path):
+    """Per-PR ordering cannot help ``final``; under ``incremental`` it decides the prefix chain.
+
+    On this fixture the PRs that consume a renamed symbol are numbered *below* the rename, so
+    canonical order fails the prefix chain and an alternative order succeeds. Measured:
+    canonical reaches 3, permutation reaches 4.
+    """
+    repo = repo_factory(fixtures.build_interactions_demo)
+    canonical = optimize(
+        repo, config_for(policy="incremental", ordering="canonical"), tmp_path, name="canon"
+    )
+    permutation = optimize(
+        repo,
+        config_for(
+            policy="incremental",
+            ordering="permutation",
+            optimization={"max_permutations_per_subset": 4},
+        ),
+        tmp_path,
+        name="perm",
+    )
+    assert canonical[0]["selected_count"] == 3
+    assert permutation[0]["selected_count"] == 4
+    assert permutation[0]["release_candidate"]["verified"] is True
+
+
+def test_final_policy_is_order_insensitive_on_the_same_fixture(repo_factory, tmp_path):
+    """Git's three-way merge produces identical trees in both orders, so ``final`` is symmetric.
+
+    This documents why ordering policy matters mainly for the incremental policy: for ordinary
+    content edits the merge outcome does not depend on order.
+    """
+    repo = repo_factory(fixtures.build_interactions_demo)
+    canonical = optimize(
+        repo, config_for(policy="final", ordering="canonical"), tmp_path, name="canon"
+    )
+    permutation = optimize(
+        repo,
+        config_for(
+            policy="final",
+            ordering="permutation",
+            optimization={"max_permutations_per_subset": 4},
+        ),
+        tmp_path,
+        name="perm",
+    )
+    assert canonical[0]["selected_count"] == permutation[0]["selected_count"] == 4
 
 
 def test_report_proves_infeasibility_only_with_conclusive_evidence(repo_factory, tmp_path):

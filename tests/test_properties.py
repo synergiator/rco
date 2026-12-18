@@ -30,6 +30,7 @@ from rco.optimization import (
     exhaustive_search,
     greedy_prefix_search,
     independent_set_upper_bound,
+    permutations_of,
 )
 
 
@@ -348,6 +349,38 @@ def test_permutation_ordering_explores_multiple_orderings():
     assert result.lower_bound == 2
     assert result.incumbent is not None
     assert result.incumbent.candidate.ordered_ids == ("1", "2")
+
+
+def test_permutation_reaches_a_subset_canonical_order_cannot():
+    """The whole eligible set must be probed in its declared orders, not only canonically.
+
+    Regression: the whole-set probe used to try the canonical order only, so under permutation
+    ordering a set that passes in the reverse order was recorded as a failure and the search
+    settled for a smaller incumbent.
+    """
+    ids = ["1", "2"]
+    snapshot = snapshot_of(ids)
+    oracle = Oracle(feasible=set(), order_sensitive={("2", "1"): Outcome.PASS})
+    config = RunConfig.model_validate(
+        {"optimization": {"ordering": "permutation", "max_permutations_per_subset": 2}}
+    )
+    result = adaptive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        evaluate=oracle,
+        relations=Relations(),
+    )
+    assert result.status is Status.OPTIMAL
+    assert result.incumbent is not None
+    assert result.incumbent.candidate.ordered_ids == ("2", "1")
+
+
+def test_permutations_include_the_reverse_order():
+    """Reversal is included deterministically: it is the common producer/consumer direction."""
+    orders = permutations_of(["1", "2", "3", "4"], 2, 9)
+    assert orders[0] == ("1", "2", "3", "4")
+    assert orders[1] == ("4", "3", "2", "1")
 
 
 def test_exact_mode_explores_orders_under_permutation_policy():

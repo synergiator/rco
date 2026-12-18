@@ -113,3 +113,21 @@ runs do not need. Making the cost explicit keeps the default honest and cheap.
 "verified" per repository, and inventing a no-op gate would report success for doing nothing.
 
 **Cost.** First use requires writing configuration by hand. This is intentional.
+
+---
+
+## ADR-009 — Permutation search evaluates every declared order of a subset
+
+**Decision.** The whole-set probe, seeded random subsets and repair-by-inclusion evaluate each
+subset in the orders declared by the ordering policy, stopping at the first PASS. The order list
+is canonical, then reversed canonical, then seeded samples.
+
+**Reason.** These three steps originally tried only the canonical order, which made
+`ordering: permutation` largely inert outside the greedy baselines: a set that passed in another
+order was recorded as a failure. Measured consequence on the six-PR interactions fixture under
+`incremental`: 3 PRs selected instead of 4. Reversal is included because "producer before
+consumer" is frequently the reverse of PR-number order.
+
+**Cost.** Permutation runs cost 3–4x more evaluations than canonical ones (159 vs 40 on the
+same fixture), and they are still sampled rather than exhaustive, so the optimality claim stays
+scoped to the sampled order space.

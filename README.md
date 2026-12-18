@@ -35,8 +35,8 @@ upstream branch is touched, and the source repository's working tree is never mo
 
 1. **Feasibility is not monotone.** A failing subset does not exclude its supersets, and two
    failing PRs can succeed together. RCO never prunes a superset from a failing subset.
-2. **Evidence is scoped.** A conclusive failure under canonical ordering excludes *that exact
-   assignment*, expressed as a no-good `Σ(1−x_i for i∈S) + Σ x_i for i∉S ≥ 1`. Nothing wider.
+2. **Evidence is scoped.** A conclusive failure excludes *that exact assignment*, expressed as
+   a no-good `Σ(1−x_i for i∈S) + Σ x_i for i∉S ≥ 1`. Nothing wider.
 3. **Inconclusive is not infeasible.** `TIMEOUT`, `INFRASTRUCTURE_FAILURE`, `FLAKY` and
    `UNRESOLVED` never support a proof.
 4. **Search status is separate from verification.** `OPTIMAL` requires a sound proof within the
@@ -44,6 +44,16 @@ upstream branch is touched, and the source repository's working tree is never mo
    gap. An unverified candidate is never exported as `PASS`.
 5. **The base must pass first.** A failing base blocks optimization instead of producing an
    optimistic result.
+
+## What the ordering policy actually buys
+
+For ordinary content edits, Git's three-way merge is order-symmetric: merging A-then-B and
+B-then-A produce identical trees, and modify/delete conflicts fail in both directions. Ordering
+therefore matters through the *intermediate* states, which is what the `incremental` policy
+checks. Measured on a six-PR fixture: `incremental` reaches 3 PRs in canonical order and 4 with
+permutation search, because only a non-canonical order has a buildable prefix chain. Under
+`final` both reach 4. That is the difference between canonical exactness and
+permutation-global exactness, and RCO reports which one it established.
 
 ## Installation
 

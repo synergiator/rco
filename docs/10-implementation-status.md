@@ -55,30 +55,63 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **118 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
+Test suite: **122 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
 integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container backend
 (`test_container.py`, skipped without an engine) and property tests against the exhaustive
 reference (`test_properties.py`).
 
 ```
 $ uv run pytest -q
-118 passed in 26.85s
+122 passed in 77.46s
 
 $ uv run ruff check .
 All checks passed!
 ```
 
-End-to-end demo (`uv run python examples/demo.py`), six PRs covering textual conflict, semantic
-conflict, order dependence and a broken PR:
+End-to-end demo (`uv run python examples/demo.py`), three runs over two purpose-built
+repositories:
 
-```
-policy=final        status=FEASIBLE  selected=4 of 6  bound=6  evaluations=40 (cache 20)  tests=58
-policy=incremental  status=FEASIBLE  selected=4 of 6  bound=6  evaluations=40 (cache 20)  tests=58
-```
+| run | selected | status | evaluations |
+| --- | --- | --- | --- |
+| interactions, `final` + `canonical` | 4 of 6 | `FEASIBLE` | 40 |
+| interactions, `final` + `permutation` | 4 of 6 | `FEASIBLE` | 159 |
+| interactions, `incremental` + `canonical` | 3 of 6 | `FEASIBLE` | 43 |
+| interactions, `incremental` + `permutation` | 4 of 6 | `FEASIBLE` | 165 |
+| repair, `exact` | 3 of 3 | `OPTIMAL` | 1 |
+
+The two `incremental` rows are the ordering-policy demonstration: the same six PRs, the same
+verification gates, and a one-PR difference caused only by which order the prefix chain takes.
+
+The repair repository is the non-monotonic case: `{5,6}` fails, `{5,6,7}` passes, and the exact
+sweep reaches the optimum that no downward-closed search could.
 
 Property tests compare the adaptive search against the exhaustive reference over randomised
 non-monotone instances (12 seeds): the adaptive lower bound never exceeds the exhaustive
 optimum, and on 4-PR instances with a generous budget it matches it exactly in all 8 seeds.
+
+### Two findings from building the fixtures
+
+**Ordering policy matters through prefix verification, not through Git.** For ordinary content
+edits, Git's three-way merge is order-symmetric: merging A-then-B and B-then-A produced
+identical trees in every case measured, including rename+edit and a plain rename alongside a
+line edit. Modify/delete conflicts are symmetric too (both orders fail). So a plain merge either
+works in both orders or in neither.
+
+The ordering policy therefore changes the answer only where the *intermediate* state is
+checked — the `incremental` policy — or where a prefix is genuinely unbuildable. Measured on the
+six-PR interactions fixture under `incremental`: canonical order reaches **3**, permutation
+order reaches **4**, because two PRs consume a symbol renamed by a PR with a higher number, so
+only a non-canonical order has a buildable prefix chain. Under `final` both reach 4. This is
+why `docs/01-formal-model.md` describes canonical exactness as distinct from
+permutation-global exactness.
+
+**That finding exposed a real defect, now fixed.** The whole eligible set used to be probed in
+canonical order only, so under `permutation` a set that passes in another order was recorded as
+a failure and the search settled for a smaller incumbent. The probe, the seeded random subsets
+and repair-by-inclusion now evaluate each subset in its declared orders, and the order list
+includes the reverse permutation deterministically (producer-before-consumer is frequently the
+reverse of PR-number order). `tests/test_properties.py::test_permutation_reaches_a_subset_canonical_order_cannot`
+and `tests/test_integration.py::test_ordering_policy_changes_the_optimum_on_real_git` pin both.
 
 ## Known limitations
 
@@ -95,6 +128,10 @@ optimum, and on 4-PR instances with a generous budget it matches it exactly in a
    resource limits are applied, but this is not a hardened hostile-code boundary.
 7. **No benchmark adapters yet.** BulkPR-Bench, MCon4J and AST-Merging are milestone 3.
 8. **Wall-clock deadlines can cost reproducibility.** They are reported, not hidden.
+9. **Parallelism is limited to search batches.** In adaptive mode candidates are evaluated one
+   at a time because each result can change the next proposal, so `workers` mainly helps exact
+   mode and the fresh-verification step. The demo's permutation runs are the slowest for this
+   reason. Widening parallelism safely needs M2's deterministic scheduler work.
 
 ## Next milestones
 

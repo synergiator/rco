@@ -513,6 +513,120 @@ def build_one_broken(destination: Path) -> GitRepo:
     return repo
 
 
+def build_interactions_demo(destination: Path) -> GitRepo:
+    """Six-PR fixture reproducing the demo's interaction mix.
+
+    PR 1/2 conflict textually, PR 3/4 pass alone but break a cross-module invariant together,
+    and PR 9 consumes a symbol that PR 10 renames — with the consumer numbered below the
+    producer, so canonical order fails the prefix chain under the incremental policy.
+    """
+    repo = _init(destination)
+    _baseline(
+        repo.path,
+        {
+            "src/pkg/__init__.py": "",
+            "src/pkg/shared.py": "VALUE = 0\n",
+            "src/pkg/items.py": "MAX_ITEMS = 5\n",
+            "src/pkg/batch.py": "BATCH = 2\n",
+            "src/pkg/limits.py": """
+                from pkg.batch import BATCH
+                from pkg.items import MAX_ITEMS
+
+
+                def page_budget() -> int:
+                    return MAX_ITEMS * BATCH
+            """,
+            "src/pkg/renamed.py": "OLD = 1\n",
+            "tests/test_shared.py": """
+                from pkg.shared import VALUE
+
+
+                def test_value_in_range():
+                    assert VALUE in (0, 1, 2)
+            """,
+            "tests/test_invariant.py": """
+                from pkg.limits import page_budget
+
+
+                def test_one_page_budget():
+                    assert page_budget() <= 20
+            """,
+            "tests/test_renamed.py": """
+                from pkg.renamed import OLD
+
+
+                def test_old():
+                    assert OLD == 1
+            """,
+        },
+    )
+    repo.pr_branch(
+        "1",
+        {
+            "src/pkg/shared.py": "VALUE = 1\n",
+            "tests/test_one.py": """
+                from pkg.shared import VALUE
+
+
+                def test_one():
+                    assert VALUE == 1
+            """,
+        },
+        "pr 1: VALUE = 1",
+    )
+    repo.pr_branch(
+        "2",
+        {
+            "src/pkg/shared.py": "VALUE = 2\n",
+            "tests/test_two.py": """
+                from pkg.shared import VALUE
+
+
+                def test_two():
+                    assert VALUE == 2
+            """,
+        },
+        "pr 2: VALUE = 2",
+    )
+    repo.pr_branch("3", {"src/pkg/items.py": "MAX_ITEMS = 8\n"}, "pr 3: MAX_ITEMS = 8")
+    repo.pr_branch("4", {"src/pkg/batch.py": "BATCH = 3\n"}, "pr 4: BATCH = 3")
+    repo.pr_branch(
+        "9",
+        {
+            "src/pkg/consumer.py": """
+                from pkg.renamed import NEW
+
+
+                def consume():
+                    return NEW
+            """,
+            "tests/test_consumer.py": """
+                from pkg.consumer import consume
+
+
+                def test_consume():
+                    assert consume() == 1
+            """,
+        },
+        "pr 9: consume NEW before it exists",
+    )
+    repo.pr_branch(
+        "10",
+        {
+            "src/pkg/renamed.py": "NEW = 1\n",
+            "tests/test_renamed.py": """
+                from pkg.renamed import NEW
+
+
+                def test_new():
+                    assert NEW == 1
+            """,
+        },
+        "pr 10: rename OLD to NEW",
+    )
+    return repo
+
+
 def cleanup(path: Path) -> None:
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)

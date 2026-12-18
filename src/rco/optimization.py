@@ -169,7 +169,12 @@ class SearchResult:
 def permutations_of(
     ids: Sequence[str], budget: int, seed: int, max_size: int = 6
 ) -> list[tuple[str, ...]]:
-    """Deterministic list of orderings to try for one subset (canonical order first).
+    """Deterministic list of orderings to try for one subset.
+
+    Order: canonical, then reversed canonical, then seeded random samples. The reversal is not
+    cosmetic — under the ``incremental`` policy the prefix chain decides feasibility, and
+    "producer before consumer" is frequently the reverse of canonical order (PR numbers do not
+    encode dependencies).
 
     Permuting a large subset is factorial, so the guard ``max_size`` keeps the canonical order
     only when the subset is too large to permute within the declared guard.
@@ -178,14 +183,20 @@ def permutations_of(
     orders: list[tuple[str, ...]] = [base]
     if budget <= 1 or len(ids) <= 1 or len(ids) > max_size:
         return orders
-    rest = sorted({order for order in itertools.permutations(ids)} - {base})
-    rng = random.Random(f"{seed}:{'|'.join(ids)}")
-    if len(rest) > budget - 1:
-        sampled = rng.sample(rest, budget - 1)
-        # Stable, reproducible ordering of the sample.
-        rest = sorted(sampled)
-    orders.extend(rest[: budget - 1])
-    return orders
+
+    reversed_order = tuple(reversed(base))
+    if len(orders) < budget:
+        orders.append(reversed_order)
+
+    pool = sorted({order for order in itertools.permutations(ids)} - set(orders))
+    if budget - len(orders) >= len(pool):
+        orders.extend(pool)
+        return orders[:budget]
+    if pool:
+        rng = random.Random(f"{seed}:{'|'.join(ids)}")
+        sampled = sorted(rng.sample(pool, budget - len(orders)))
+        orders.extend(sampled)
+    return orders[:budget]
 
 
 def order_candidates(
@@ -209,6 +220,33 @@ def order_candidates(
         if relations.admissible(order)
     ]
     return unadmissible
+
+
+def evaluate_subset(
+    subset: Sequence[str],
+    *,
+    snapshot: Snapshot,
+    config: RunConfig,
+    relations: Relations,
+    evaluate: Evaluator,
+    result: SearchResult,
+) -> Evaluation | None:
+    """Evaluate the orders declared for one subset, stopping at the first PASS.
+
+    Under canonical ordering this is a single evaluation. Under permutation ordering it walks
+    the declared order list, so an alternative order can rescue an otherwise failing subset,
+    which is the point of that policy. Returns the last evaluation, or ``None`` when the subset
+    has no admissible order.
+    """
+    last: Evaluation | None = None
+    for candidate in order_candidates(subset, snapshot, config, relations):
+        last = evaluate(candidate)
+        result.evaluations += 1
+        if last.from_cache:
+            result.cache_hits += 1
+        if last.passed:
+            break
+    return last
 
 
 # --------------------------------------------------------------------------------------
@@ -390,8 +428,8 @@ def delta_debug(
 ) -> tuple[str, ...]:
     """Minimise an observed failing set, keeping a conclusive failure at every step.
 
-    The output is *not* a proven universally-incompatible group; it is the evidence that
-    "this exact set, in canonical order, fails". Recorded as a no-good over exactly that set.
+    The output is not a proven universally-incompatible group; it is evidence that "this exact
+    set fails in the declared orders". It is recorded as a no-good over exactly that set.
     """
     current = list(snapshot.canonical(failing))
     probes = 0
@@ -457,21 +495,25 @@ def adaptive_search(
     # 1. Whole eligible set first: a pass here is optimal under the declared policy.
     whole = [pr for pr in canonical if pr not in relations.must_exclude]
     if whole and relations.admissible(whole) and not spent():
-        probe = evaluate(snapshot.canonical(whole))
-        result.evaluations += 1
-        if probe.from_cache:
-            result.cache_hits += 1
-        if probe.passed:
+        probe = evaluate_subset(
+            whole,
+            snapshot=snapshot,
+            config=config,
+            relations=relations,
+            evaluate=evaluate,
+            result=result,
+        )
+        if probe is not None and probe.passed:
             result.incumbent = probe
             result.lower_bound = len(probe.candidate.ordered_ids)
             result.upper_bound = result.lower_bound
             result.status = Status.OPTIMAL
             result.reason = "the entire eligible set verified"
             return result
-        if probe.conclusive_failure and len(whole) > 1:
+        if probe is not None and probe.conclusive_failure and len(whole) > 1:
             result.notes.append(
-                "whole-set probe failed conclusively; feasibility is not monotone, so no "
-                "subset is excluded by this observation"
+                "whole-set probe failed conclusively in every declared order; feasibility is "
+                "not monotone, so no subset is excluded by this observation"
             )
             minimised = delta_debug(
                 whole, evaluate=evaluate, snapshot=snapshot, config=config, result=result
@@ -480,7 +522,7 @@ def adaptive_search(
                 {
                     "kind": "observed_failure",
                     "prs": list(minimised),
-                    "scope": "canonical order, this exact set only",
+                    "scope": "this exact set in the declared orders",
                     "excludes": "exactly this assignment",
                 }
             )
@@ -507,66 +549,66 @@ def adaptive_search(
             result.incumbent = greedy.incumbent
             result.notes.append(f"incumbent improved by {name} greedy")
 
-    # 3. Seeded random subsets, largest first, to escape greedy local optima. Candidates are
-    # generated deterministically, then evaluated level-synchronously in one ordered batch.
+    # 3. Seeded random subsets, largest first, to escape greedy local optima. Subsets are
+    # generated deterministically, then each is evaluated in its declared orders.
     rng = random.Random(config.optimization.seed)
     pool = whole or canonical
-    proposals: list[tuple[str, ...]] = []
+    subsets: list[tuple[str, ...]] = []
     attempts = 0
     while attempts < 64 and n > 2:
         attempts += 1
-        size = rng.randint(max(2, result.lower_bound + 1), n)
-        subset = tuple(sorted(rng.sample(pool, k=min(size, len(pool)))))
-        candidates = order_candidates(subset, snapshot, config, relations)
-        if candidates and candidates[0] not in proposals:
-            proposals.append(candidates[0])
-    if proposals and not spent():
-        remaining = max(budget - result.evaluations, 0) if budget else len(proposals)
-        probes = parallel_prefetch(
-            proposals,
+        low = min(result.lower_bound + 1, n)
+        size = rng.randint(max(2, low), n)
+        subset = snapshot.canonical(rng.sample(pool, k=min(size, len(pool))))
+        if subset and subset not in subsets:
+            subsets.append(subset)
+    for subset in subsets:
+        if spent():
+            break
+        probe = evaluate_subset(
+            subset,
+            snapshot=snapshot,
+            config=config,
+            relations=relations,
             evaluate=evaluate,
-            batch=batch,
-            limit=min(len(proposals), remaining or len(proposals)),
+            result=result,
         )
-        for probe in probes:
-            result.evaluations += 1
-            if probe.from_cache:
-                result.cache_hits += 1
-            if probe.passed and len(probe.candidate.ordered_ids) > result.lower_bound:
+        if probe is not None and probe.passed:
+            size = len(probe.candidate.ordered_ids)
+            if size > result.lower_bound:
                 result.incumbent = probe
-                result.lower_bound = len(probe.candidate.ordered_ids)
+                result.lower_bound = size
                 result.notes.append("incumbent improved by seeded random subset")
 
     # 4. Repair-by-inclusion around the incumbent: try adding each excluded PR, one inclusion
-    # level per batch so an accepted addition is visible to the next level.
+    # level at a time so an accepted addition is visible to the next level.
     while result.incumbent is not None and not spent():
         chosen = list(result.incumbent.candidate.ordered_ids)
-        trials: list[tuple[str, ...]] = []
-        for pr in canonical:
-            if pr in chosen or pr in relations.must_exclude:
-                continue
-            candidates = order_candidates([*chosen, pr], snapshot, config, relations)
-            if candidates and candidates[0] not in trials:
-                trials.append(candidates[0])
-        if not trials:
+        excluded = [
+            pr for pr in canonical if pr not in chosen and pr not in relations.must_exclude
+        ]
+        if not excluded:
             break
-        remaining = max(budget - result.evaluations, 0) if budget else len(trials)
-        probes = parallel_prefetch(
-            trials, evaluate=evaluate, batch=batch, limit=min(len(trials), remaining or len(trials))
-        )
         improved = False
-        for probe in probes:
-            result.evaluations += 1
-            if probe.from_cache:
-                result.cache_hits += 1
-            if probe.passed and len(probe.candidate.ordered_ids) > result.lower_bound:
-                result.incumbent = probe
-                result.lower_bound = len(probe.candidate.ordered_ids)
-                result.notes.append(
-                    f"incumbent improved by inclusion of "
-                    f"{[pr for pr in probe.candidate.ordered_ids if pr not in chosen]}"
-                )
-                improved = True
+        for pr in excluded:
+            if spent():
+                break
+            probe = evaluate_subset(
+                [*chosen, pr],
+                snapshot=snapshot,
+                config=config,
+                relations=relations,
+                evaluate=evaluate,
+                result=result,
+            )
+            if probe is not None and probe.passed:
+                size = len(probe.candidate.ordered_ids)
+                if size > result.lower_bound:
+                    result.incumbent = probe
+                    result.lower_bound = size
+                    chosen = list(probe.candidate.ordered_ids)
+                    improved = True
+                    result.notes.append(f"incumbent improved by inclusion of {pr}")
         if not improved:
             break
 
