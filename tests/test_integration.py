@@ -448,6 +448,38 @@ def test_incremental_policy_accepts_clean_prefix_chain(repo_factory, tmp_path):
 # -- helper coverage -----------------------------------------------------------------
 
 
+def test_report_contains_the_declared_output_contract(repo_factory, tmp_path):
+    """docs/06-runtime-state.md names fields the report must carry."""
+    repo = repo_factory(fixtures.build_all_compatible)
+    report, _ = optimize(repo, config_for(), tmp_path)
+    required = {
+        "selected_count",
+        "selected_prs",
+        "excluded_prs",
+        "merge_order",
+        "verification_result",
+        "exported_ref",
+    }
+    assert required <= set(report)
+    assert {"base_sha", "identity", "base_ref"} <= set(report["repository"])
+    assert {"total_open_prs", "eligible_prs"} <= set(report["snapshot"])
+    assert {"optimization_status", "lower_bound", "upper_bound", "optimality_gap_percent"} <= set(
+        report["search"]
+    )
+    assert {"candidate_evaluations", "cache_hits", "test_executions"} <= set(report["accounting"])
+    assert {"verification", "ordering"} <= set(report["policies"])
+    assert isinstance(report["release_candidate"]["result_sha"], str)
+
+
+def test_report_proves_infeasibility_only_with_conclusive_evidence(repo_factory, tmp_path):
+    repo = repo_factory(fixtures.build_one_broken)
+    report, _ = optimize(repo, config_for(mode="exact"), tmp_path)
+    assert report["search"]["status"] in {"OPTIMAL", "FEASIBLE"}
+    # The broken PR is excluded without any claim about a superset containing it.
+    excluded = {item["id"] for item in report["excluded_prs"]}
+    assert excluded == {"2"}
+
+
 def test_build_report_marks_unverified_candidate(repo_factory, tmp_path):
     repo = repo_factory(fixtures.build_all_compatible)
     report, result = optimize(repo, config_for(), tmp_path)

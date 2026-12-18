@@ -55,14 +55,14 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **116 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
+Test suite: **118 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
 integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container backend
 (`test_container.py`, skipped without an engine) and property tests against the exhaustive
 reference (`test_properties.py`).
 
 ```
 $ uv run pytest -q
-116 passed in 25.63s
+118 passed in 26.85s
 
 $ uv run ruff check .
 All checks passed!

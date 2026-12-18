@@ -361,9 +361,11 @@ def build_report(
         },
         "search": {
             "status": str(result.status),
+            "optimization_status": str(result.status),
             "lower_bound": result.lower_bound,
             "upper_bound": result.upper_bound,
             "certified_absolute_gap": result.certified_gap,
+            "optimality_gap_percent": result.relative_gap_percent,
             "certified_relative_gap_percent": result.relative_gap_percent,
             "reason": result.reason,
             "notes": notes,
@@ -377,6 +379,9 @@ def build_report(
             "git_merges": evaluator_stats.git_merges,
             "elapsed_seconds": round(elapsed_seconds, 3),
         },
+        "verification_result": (
+            str(fresh.outcome) if fresh is not None else str(base_evaluation.outcome)
+        ),
         "selected_count": len(selected),
         "selected_prs": selected,
         "merge_order": selected,
