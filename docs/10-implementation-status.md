@@ -8,10 +8,10 @@ page.
 | Command | Behaviour |
 | --- | --- |
 | `rco inspect` | Pins base and PR heads, lists eligibility, reports whether verification is declared. Exit 3 when the configuration is not runnable (for example no gates declared). |
-| `rco snapshot` | Not a separate command: `inspect` and `optimize` both persist the immutable snapshot (base SHA, every PR SHA, metadata, Git version) into SQLite, and reports carry its digest. |
+| `rco snapshot` | Not a separate command in milestone 1: `inspect` and `optimize` both persist the immutable snapshot (base SHA, every PR SHA, metadata, Git version) into SQLite, and reports carry its digest. |
 | `rco optimize` | Search → verify → fresh re-verification → local ref export → `report.json` + `report.md`. Exit 4 when no fresh PASS exists. |
 | `rco verify` | Verifies explicitly named ordered candidates, independently of any search. |
-| `rco resume` | Re-runs against the same output directory; the composite cache identity makes completed evaluations reusable. |
+| `rco resume` | Re-runs against the same output directory. Snapshot and completed evaluations are reusable; the search proposal sequence restarts, because checkpointed optimizer state is M2. |
 | `rco report` | Renders a persisted `report.json` as Markdown, or dumps it as JSON. |
 
 ## Implementation decisions worth knowing**Snapshot population.** Milestone 1 ingests *local* repositories only, with candidate PRs
@@ -150,6 +150,12 @@ contains a freshly verified candidate.
    at a time because each result can change the next proposal, so `workers` mainly helps exact
    mode and the fresh-verification step. The demo's permutation runs are the slowest for this
    reason. Widening parallelism safely needs M2's deterministic scheduler work.
+10. **`resume` reuses evidence but does not restore optimizer state.** It is an alias for
+    `optimize` over the same output directory: completed evaluations and the snapshot are
+    reusable through the composite cache key, but the search restarts its proposal sequence.
+    Checkpointed optimizer state is M2.
+11. **`snapshot` is not a separate command.** `inspect` and `optimize` both persist the immutable
+    snapshot; `docs/02-architecture.md` lists `rco snapshot` as the target interface.
 
 ## Next milestones
 

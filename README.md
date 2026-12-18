@@ -30,7 +30,6 @@ rco verify --repo /path/to/repo --config rco.yaml --candidate 12,7,31
 Each run produces `report.json` and `report.md` plus a SQLite evidence cache, and exports the
 freshly verified commit as a local Git ref (`refs/rco/verified/...`). Nothing is pushed, no
 upstream branch is touched, and the source repository's working tree is never modified.
-
 ## The five ideas that make it correct
 
 1. **Feasibility is not monotone.** A failing subset does not exclude its supersets, and two
