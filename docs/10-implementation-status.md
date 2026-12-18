@@ -14,9 +14,7 @@ page.
 | `rco resume` | Re-runs against the same output directory; the composite cache identity makes completed evaluations reusable. |
 | `rco report` | Renders a persisted `report.json` as Markdown, or dumps it as JSON. |
 
-## Implementation decisions worth knowing
-
-**Snapshot population.** Milestone 1 ingests *local* repositories only, with candidate PRs
+## Implementation decisions worth knowing**Snapshot population.** Milestone 1 ingests *local* repositories only, with candidate PRs
 found at `refs/heads/pr/<id>`. Passing a GitHub URL fails with an explicit message rather than
 silently cloning something unverifiable. Paginated GitHub ingestion with fork refs is milestone
 4; the provider boundary is isolated in `runner._resolve_repo_path` and `git_ops.snapshot_local`
@@ -35,7 +33,8 @@ history, not on a re-simulation.
 **Outcome classification.** Setup failures are `INFRASTRUCTURE_FAILURE`; build and test
 failures are distinct; exit 124 is `TIMEOUT`; differing outcomes across `verification.attempts`
 attempts is `FLAKY`. Only `MERGE_CONFLICT`, `BUILD_FAILURE` and `TEST_FAILURE` may inform a
-proof.
+proof. The fresh re-verification that gates the export uses the same attempt loop, so a flaky
+gate is `FLAKY` in both places rather than passing the final check by luck.
 
 **Bounds.** The certified upper bound comes from the declared relations: greedy matching in the
 incompatibility graph plus must-exclude and broken-dependency propagation. It is sound and
@@ -112,6 +111,25 @@ and repair-by-inclusion now evaluate each subset in its declared orders, and the
 includes the reverse permutation deterministically (producer-before-consumer is frequently the
 reverse of PR-number order). `tests/test_properties.py::test_permutation_reaches_a_subset_canonical_order_cannot`
 and `tests/test_integration.py::test_ordering_policy_changes_the_optimum_on_real_git` pin both.
+
+**CI caught a second defect.** The gated demo step and the flaky-gate test together surfaced
+that fresh re-verification ran the gates once, ignoring `verification.attempts`. A gate that
+alternates pass/fail could therefore be exported as verified even though search had classified
+it `FLAKY`. The fresh path now honours the same attempt policy. The test itself was
+parity-dependent — it asserted the outcome of an alternating gate whose call count depends on
+the search path — so it passed locally and failed on the 3.12 runner; it now pins `workers=1`
+and a small budget so the call sequence is fixed.
+
+## Verification evidence
+
+```
+$ gh run view 50286253075 --json jobs
+test (3.12) -> success
+test (3.13) -> success
+```
+
+CI runs `ruff check`, the full test suite, the end-to-end demo, and a check that the demo report
+contains a freshly verified candidate.
 
 ## Known limitations
 
