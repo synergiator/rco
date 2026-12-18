@@ -686,37 +686,69 @@ def _fresh_verification(
     work_root: Path,
     order: tuple[str, ...],
 ) -> Evaluation:
+    """Re-integrate and re-verify the selected candidate outside the evidence cache.
+
+    The declared ``attempts`` are honoured here too: exporting a candidate that would have been
+    classified FLAKY during search would defeat the point of the fresh check.
+    """
     worktree = work_root / "fresh"
-    if worktree.exists():
-        git_ops.remove_worktree(repo, worktree)
-    git_ops.create_worktree(repo, snapshot.base_sha, worktree)
-    try:
-        by_id = snapshot.by_id
-        integration = git_ops.integrate(
-            repo, worktree, snapshot.base_sha, tuple((pr, by_id[pr].sha) for pr in order)
-        )
-        if not integration.ok:
-            return Evaluation(
-                candidate=Candidate(order),
-                outcome=Outcome.MERGE_CONFLICT,
-                duration_ms=0,
-                merge_states=tuple(state.to_dict() for state in integration.states),
-                detail="fresh verification could not reproduce the merge",
-            )
-        gate = verifier.verify(worktree)
-        return Evaluation(
-            candidate=Candidate(order),
-            outcome=gate.outcome,
-            duration_ms=gate.duration_ms,
-            merge_states=tuple(state.to_dict() for state in integration.states),
-            steps=gate.steps,
-            tree_sha=integration.tree_sha,
-            result_sha=integration.head_sha,
-            detail=gate.detail,
-        )
-    finally:
-        if not config.verification.retain_worktree:
+    by_id = snapshot.by_id
+    order_pairs = tuple((pr, by_id[pr].sha) for pr in order)
+    outcomes: list[Evaluation] = []
+
+    for attempt in range(1, config.verification.attempts + 1):
+        if worktree.exists():
             git_ops.remove_worktree(repo, worktree)
+        git_ops.create_worktree(repo, snapshot.base_sha, worktree)
+        try:
+            integration = git_ops.integrate(repo, worktree, snapshot.base_sha, order_pairs)
+            if not integration.ok:
+                outcomes.append(
+                    Evaluation(
+                        candidate=Candidate(order),
+                        outcome=Outcome.MERGE_CONFLICT,
+                        duration_ms=0,
+                        attempt=attempt,
+                        merge_states=tuple(
+                            state.to_dict() for state in integration.states
+                        ),
+                        detail="fresh verification could not reproduce the merge",
+                    )
+                )
+                continue
+            gate = verifier.verify(worktree)
+            outcomes.append(
+                Evaluation(
+                    candidate=Candidate(order),
+                    outcome=gate.outcome,
+                    duration_ms=gate.duration_ms,
+                    attempt=attempt,
+                    merge_states=tuple(state.to_dict() for state in integration.states),
+                    steps=gate.steps,
+                    tree_sha=integration.tree_sha,
+                    result_sha=integration.head_sha,
+                    detail=gate.detail,
+                )
+            )
+        finally:
+            if not config.verification.retain_worktree:
+                git_ops.remove_worktree(repo, worktree)
+
+    last = outcomes[-1]
+    if len({str(item.outcome) for item in outcomes}) > 1:
+        return Evaluation(
+            candidate=last.candidate,
+            outcome=Outcome.FLAKY,
+            duration_ms=last.duration_ms,
+            attempt=len(outcomes),
+            merge_states=last.merge_states,
+            steps=last.steps,
+            detail=(
+                "fresh re-verification is inconsistent across "
+                f"{len(outcomes)} attempts: {[str(item.outcome) for item in outcomes]}"
+            ),
+        )
+    return last
 
 
 def _write_report_files(report: dict[str, Any], output_dir: Path) -> None:

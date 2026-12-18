@@ -20,6 +20,11 @@ jobs:
       - name: End-to-end demo
         if: matrix.python == '3.12'
         run: uv run python examples/demo.py > demo-report.md
+      - name: Fail if the demo did not export a verified candidate
+        if: matrix.python == '3.12'
+        run: |
+          grep -q 'Release candidate' demo-report.md
+          grep -q 'freshly verified commit' demo-report.md
       - name: Upload demo report
         if: matrix.python == '3.12'
         uses: actions/upload-artifact@v4

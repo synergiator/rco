@@ -204,7 +204,11 @@ def test_flaky_gates_are_classified_as_flaky(tmp_path):
 
 
 def test_nondeterministic_gate_never_yields_a_verified_rc(repo_factory, tmp_path):
-    """A gate that alternates pass/fail must never produce a verified release candidate."""
+    """A gate that alternates pass/fail must never produce a verified release candidate.
+
+    The counter makes the gate alternate on every invocation, so whatever call order the run
+    takes, at least one pair of attempts disagrees and the candidate cannot be exported.
+    """
     repo = repo_factory(fixtures.build_all_compatible)
     counter = tmp_path / "count"
     config_obj = RunConfig.model_validate(
@@ -216,7 +220,8 @@ def test_nondeterministic_gate_never_yields_a_verified_rc(repo_factory, tmp_path
                     f"test $((n % 2)) -eq 0"
                 ],
                 "attempts": 2,
-            }
+            },
+            "optimization": {"workers": 1, "max_evaluations": 20},
         }
     )
     report, _ = run_optimize(
@@ -227,7 +232,10 @@ def test_nondeterministic_gate_never_yields_a_verified_rc(repo_factory, tmp_path
         output_dir=tmp_path / "out",
     )
     rc = report["release_candidate"]
-    assert rc is None or rc["verified"] is False
+    assert rc is None or rc["verified"] is False, (
+        "an alternating gate must never be exported as a verified release candidate"
+    )
+    assert counter.exists()
 
 
 def test_retain_worktree_keeps_intermediate_state(repo_factory, tmp_path):
