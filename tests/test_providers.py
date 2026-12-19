@@ -44,7 +44,7 @@ def test_local_is_the_default_provider():
 
 def test_unregistered_provider_fails_closed():
     """A provider that is not implemented must never fall back to another provider."""
-    config_obj = RunConfig.model_validate({"repository": {"provider": "github"}})
+    config_obj = RunConfig.model_validate({"repository": {"provider": "svn"}})
     with pytest.raises(ProviderError, match="not implemented"):
         select_provider(config_obj)
 
@@ -59,7 +59,7 @@ def test_cli_reports_an_unimplemented_provider_cleanly(tmp_path, capsys):
 
     config_path = tmp_path / "rco.yaml"
     config_path.write_text(
-        "version: 1\nrepository:\n  provider: github\n", encoding="utf-8"
+        "version: 1\nrepository:\n  provider: svn\n", encoding="utf-8"
     )
     code = main(
         ["inspect", "--repo", str(tmp_path), "--config", str(config_path), "--json"]

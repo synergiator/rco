@@ -572,18 +572,28 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def _snapshot_through_provider(
-    repo_path: str, base_ref: str | None, config: RunConfig
+    repo_path: str,
+    base_ref: str | None,
+    config: RunConfig,
+    notes: list[str] | None = None,
 ) -> Snapshot:
     """Build the snapshot via the declared provider.
 
     ``snapshot.repo_path`` is always a materialised local repository, which is the provider
     contract: everything downstream operates on local Git objects only.
+
+    ``Snapshot`` is frozen, so a provider that had to degrade (no API token, API unreachable)
+    cannot attach its caveats to it. When ``notes`` is given, the provider's declared
+    limitations are appended to it, so ``rco inspect`` can print them as findings.
     """
     from rco.providers import select_provider
 
     provider = select_provider(config)
     locator = provider.resolve(repo_path)
-    return provider.snapshot(locator, config.repository, base_ref)
+    snapshot = provider.snapshot(locator, config.repository, base_ref)
+    if notes is not None:
+        notes.extend(getattr(provider, "notes", ()) or ())
+    return snapshot
 
 
 def run_optimize(
@@ -611,7 +621,8 @@ def run_optimize(
 
     started = time.monotonic()
 
-    snapshot = _snapshot_through_provider(repo_path, base_ref, config)
+    provider_notes: list[str] = []
+    snapshot = _snapshot_through_provider(repo_path, base_ref, config, notes=provider_notes)
     repo = Path(snapshot.repo_path)
     if not snapshot.prs:
         raise RunError(
@@ -662,6 +673,8 @@ def run_optimize(
             exported_ref=None,
             config_path=config_path,
         )
+        if provider_notes:
+            report["search"]["notes"].extend(provider_notes)
         store.save_run(
             digest(snapshot.snapshot_digest() + config.config_digest()),
             snapshot.snapshot_digest(),
@@ -741,6 +754,10 @@ def run_optimize(
         exported_ref=exported_ref,
         config_path=config_path,
     )
+    if provider_notes:
+        # Declared limitations of the snapshot (missing token, API unreachable) belong with
+        # the search notes so a reader of the report cannot take "open PRs" for granted.
+        report["search"]["notes"].extend(provider_notes)
     store.save_run(
         digest(snapshot.snapshot_digest() + config.config_digest()),
         snapshot.snapshot_digest(),
@@ -880,10 +897,11 @@ def verify_candidate(
 
 def inspect_repository(repo_path: str, base_ref: str | None, config: RunConfig) -> dict[str, Any]:
     """``rco inspect``: describe eligibility and whether verification is declared."""
-    snapshot = _snapshot_through_provider(repo_path, base_ref, config)
+    provider_notes: list[str] = []
+    snapshot = _snapshot_through_provider(repo_path, base_ref, config, notes=provider_notes)
     from rco.verification import backend_available
 
-    findings: list[str] = []
+    findings: list[str] = list(provider_notes)
     blocking: list[str] = []
     if not config.verification.has_gates:
         blocking.append(
@@ -906,7 +924,10 @@ def inspect_repository(repo_path: str, base_ref: str | None, config: RunConfig) 
             " orders per subset; canonical exactness is not permutation-global exactness"
         )
     if not snapshot.prs:
-        blocking.append("no refs matched refs/heads/pr/*: no candidates to optimize")
+        blocking.append(
+            f"provider {config.repository.provider!r} reported no candidate PRs for "
+            f"{snapshot.repo_identity}: nothing to optimize"
+        )
     return {
         "repository": snapshot.repo_identity,
         "path": snapshot.repo_path,

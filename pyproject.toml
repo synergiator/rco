@@ -26,7 +26,10 @@ packages = ["src/rco"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["docker: requires a working Docker-compatible backend"]
+markers = [
+  "docker: requires a working Docker-compatible backend",
+  "network: reaches the public internet; skipped unless RCO_NETWORK=1 is set",
+]
 
 [tool.ruff]
 target-version = "py312"
