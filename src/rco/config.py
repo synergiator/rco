@@ -44,6 +44,45 @@ class Backend(StrEnum):
     CONTAINER = "container"
 
 
+class GitHubConfig(BaseModel):
+    """Settings for the ``github`` provider.
+
+    ``extra="forbid"`` matches the rest of the configuration: an unknown key is an error rather
+    than a silently ignored setting.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Provider-owned bare clone per ``<host>/<owner>/<name>.git``. Relative paths resolve
+    #: against the working directory. The default sits inside ``.rco/``, which is gitignored.
+    cache_dir: str = ".rco/github-cache"
+    #: Remote template. ``{owner}`` and ``{name}`` are substituted; replace the host and scheme
+    #: for GitHub Enterprise, or point it at a local mirror or a ``file://`` path in tests.
+    remote: str = "https://github.com/{owner}/{name}.git"
+    #: Query the REST API when a token is available. ``false`` forces Git-only metadata.
+    api: bool = True
+    #: Environment variable holding the token. The value is never logged or persisted.
+    token_env: str = "GITHUB_TOKEN"
+    #: REST API root; change it for GitHub Enterprise.
+    api_base: str = "https://api.github.com"
+    #: Additional hosts accepted in a repository URL, on top of the configured remote host.
+    hosts: list[str] = Field(default_factory=list)
+
+    @field_validator("remote")
+    @classmethod
+    def _remote_is_a_template(cls, value: str) -> str:
+        if "{owner}" not in value or "{name}" not in value:
+            raise ValueError("repository.github.remote must contain {owner} and {name}")
+        return value
+
+    @field_validator("api_base")
+    @classmethod
+    def _api_base_is_http(cls, value: str) -> str:
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("repository.github.api_base must be an http(s) URL")
+        return value.rstrip("/")
+
+
 class RepositoryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -54,6 +93,9 @@ class RepositoryConfig(BaseModel):
     include_drafts: bool = False
     exclude: list[str] = Field(default_factory=list)
     include: list[str] = Field(default_factory=list)
+    #: Settings for the ``github`` provider. Declaring them with ``provider: local`` is
+    #: accepted but inert; nothing else reads them.
+    github: GitHubConfig = Field(default_factory=GitHubConfig)
 
 
 class VerificationConfig(BaseModel):

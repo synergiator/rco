@@ -17,6 +17,7 @@ run without saying so.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 from rco.config import RepositoryConfig, RunConfig
@@ -52,10 +53,12 @@ def select_provider(config: RunConfig) -> Provider:
     :class:`ProviderError` rather than falling back, so a run can never quietly optimize against
     a different source than the one declared.
     """
+    from rco.providers.github import GitHubProvider
     from rco.providers.local import LocalProvider
 
-    registry: dict[str, type[Provider]] = {
+    registry: dict[str, Callable[[], Provider]] = {
         LocalProvider.name: LocalProvider,
+        GitHubProvider.name: lambda: GitHubProvider(settings=config.repository.github),
     }
     requested = config.repository.provider
     if requested not in registry:
