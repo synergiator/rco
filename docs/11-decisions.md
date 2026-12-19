@@ -131,3 +131,22 @@ consumer" is frequently the reverse of PR-number order.
 **Cost.** Permutation runs cost 3–4x more evaluations than canonical ones (159 vs 40 on the
 same fixture), and they are still sampled rather than exhaustive, so the optimality claim stays
 scoped to the sampled order space.
+
+---
+
+## ADR-010 — Providers produce materialised local repositories, nothing more
+
+**Decision.** A provider's only output is a `Snapshot` whose `repo_path` is a local Git
+repository already containing the base and every PR head. Provider selection is by name, and an
+unregistered name is an error rather than a fallback.
+
+**Reason.** Two workstreams need to proceed in parallel: CP-SAT certified bounds and GitHub
+ingestion. Without a boundary, both edit the same snapshot construction and bound reporting, and
+the second one to land reshapes the contract the first built against. With the boundary, the
+search provably cannot depend on provenance
+(`tests/test_providers.py::test_seam_keeps_the_search_provider_agnostic`).
+
+**Cost.** GitHub ingestion must materialise commits locally before optimization starts, so a
+remote snapshot costs a clone/fetch and some disk. That cost buys offline replay, which the
+benchmark protocol requires anyway. An unimplemented provider fails loudly instead of letting a
+run proceed against an unintended source.

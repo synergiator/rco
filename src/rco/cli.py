@@ -101,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _print_inspection(payload: dict) -> None:
     print(f"repository : {payload['repository']}")
     print(f"path       : {payload['path']}")
+    print(f"provider   : {payload.get('provider', 'local')}")
     print(f"base       : {payload['base_ref']} @ {payload['base_sha']}")
     print(
         f"candidates : {len(payload['eligible_prs'])} eligible "

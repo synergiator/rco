@@ -382,7 +382,8 @@ def test_no_gates_refuses_to_pass(repo_factory, tmp_path):
 
 
 def test_github_url_is_rejected_explicitly(tmp_path):
-    with pytest.raises(RunError, match="provider ingestion"):
+    """A remote URL is refused by the local provider, naming the fix instead of cloning blindly."""
+    with pytest.raises(RunError, match="local provider cannot pin"):
         run_optimize(
             repo_path="https://github.com/example/repo",
             base_ref="main",
