@@ -57,29 +57,40 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **141 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
+Test suite: **196 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
 integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container backend
 (`test_container.py`, skipped without an engine), property tests against the exhaustive
-reference (`test_properties.py`) and the provider seam (`test_providers.py`).
+reference (`test_properties.py`), the provider seam (`test_providers.py`) and the CP-SAT bound
+(`test_solver.py`).
 
 ```
 $ uv run pytest -q
-141 passed in 83.67s
+196 passed in 89.70s
 
 $ uv run ruff check .
 All checks passed!
 ```
 
-End-to-end demo (`uv run python examples/demo.py`), three runs over two purpose-built
-repositories:
+End-to-end demo (`uv run python examples/demo.py`), five runs over two purpose-built
+repositories. The upper bound column is the certified one from
+[`13-cp-sat-bounds.md`](13-cp-sat-bounds.md); the evaluation counts are unaffected by the
+stronger bound.
 
-| run | selected | status | evaluations |
-| --- | --- | --- | --- |
-| interactions, `final` + `canonical` | 4 of 6 | `FEASIBLE` | 40 |
-| interactions, `final` + `permutation` | 4 of 6 | `FEASIBLE` | 159 |
-| interactions, `incremental` + `canonical` | 3 of 6 | `FEASIBLE` | 43 |
-| interactions, `incremental` + `permutation` | 4 of 6 | `FEASIBLE` | 165 |
-| repair, `exact` | 3 of 3 | `OPTIMAL` | 1 |
+| run | selected | upper bound | status | evaluations |
+| --- | --- | --- | --- | --- |
+| interactions, `final` + `canonical` | 4 of 6 | 4 (solver, 23 certified) | `OPTIMAL` | 40 |
+| interactions, `final` + `permutation` | 4 of 6 | 6 (0 certified, 142 heuristic) | `FEASIBLE` | 159 |
+| interactions, `incremental` + `canonical` | 3 of 6 | 5 (solver, 23 certified) | `FEASIBLE` | 43 |
+| interactions, `incremental` + `permutation` | 4 of 6 | 6 (0 certified, 112 heuristic) | `FEASIBLE` | 165 |
+| repair, `exact` | 3 of 3 | 3 | `OPTIMAL` | 1 |
+
+The canonical `final` run is now `OPTIMAL`: the certified bound of 4 meets the verified
+incumbent of 4. It was `FEASIBLE` with a bound of 6 before the CP-SAT model. The bound was
+confirmed independently by `exhaustive_search` over the same snapshot, which finds optimum 4 in
+16 evaluations from a separate method.
+
+The permutation rows staying at 6 with zero certified constraints is the provenance rule
+working: the explored orders are a sample, so a failure over them cannot certify anything.
 
 The two `incremental` rows are the ordering-policy demonstration: the same six PRs, the same
 verification gates, and a one-PR difference caused only by which order the prefix chain takes.
@@ -138,8 +149,11 @@ contains a freshly verified candidate.
 
 1. **No GitHub ingestion yet.** Local repositories only. A remote URL fails with an explicit
    message instead of cloning something it cannot pin reproducibly.
-2. **Upper bounds are weak.** Matching-based, not solver-derived; expect a certified gap on
-   instances with many independent PRs.
+2. **Upper bounds are exact only over the declared relations and proven evidence.** The CP-SAT
+   bound closes the gap when declared relations or conclusive canonical failures constrain the
+   problem. With neither, it stays at K, as the permutation demo rows show: 6 certified against
+   4 verified. Higher-order prohibitions, duplicate and supersession policies are not modelled
+   (`13-cp-sat-bounds.md`).
 3. **No repair of a failing base**, by design (`docs/01-formal-model.md` lists it as opt-in and
    unimplemented).
 4. **Exact mode is exponential** and capped at `exhaustive_limit` (16 by default).
@@ -152,7 +166,7 @@ contains a freshly verified candidate.
 9. **Parallelism is limited to search batches.** In adaptive mode candidates are evaluated one
    at a time because each result can change the next proposal, so `workers` mainly helps exact
    mode and the fresh-verification step. The demo's permutation runs are the slowest for this
-   reason. Widening parallelism safely needs M2's deterministic scheduler work.
+   reason. The deterministic-scheduler half of M2 is still open.
 10. **`resume` reuses evidence but does not restore optimizer state.** It is an alias for
     `optimize` over the same output directory: completed evaluations and the snapshot are
     reusable through the composite cache key, but the search restarts its proposal sequence.
@@ -162,9 +176,10 @@ contains a freshly verified candidate.
 
 ## Next milestones
 
-- **M2** — CP-SAT constraint model with provenance, stronger certified bounds, SQLite
-  checkpoint/resume of optimizer state, beam and local-search variants, environment-sensitive
-  cache invalidation tests.
+- **M2 (in progress)** — CP-SAT constraint model with provenance and stronger certified bounds:
+  **done** ([`13-cp-sat-bounds.md`](13-cp-sat-bounds.md)). Still open: SQLite checkpoint/resume
+  of optimizer state, beam and local-search variants, higher-order prohibitions and
+  duplicate/supersession relations, environment-sensitive cache invalidation tests.
 - **M3** — BulkPR-Bench track A/B adapters, official scoring, MCon4J and AST-Merging cases,
   baseline comparison reports.
 - **M4** — Paginated GitHub ingestion with fork refs, configuration discovery, offline

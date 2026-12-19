@@ -10,7 +10,8 @@ repaired by adding a third PR. Two orders of the same set can differ in outcome.
 that space, verifies every claim by actually merging and running the declared gates, and
 reports **honest bounds** rather than an asserted optimum.
 
-Status: **milestone 1 complete** — a working vertical slice. See
+Status: **milestone 1 complete, M2 bounds landed** — a working vertical slice with a
+CP-SAT-certified upper bound. See
 [implementation status](docs/10-implementation-status.md) for exactly what works, what is
 deliberately absent, and the measured results.
 
@@ -137,6 +138,7 @@ provider → immutable snapshot → optimizer → scheduler → isolated Git mer
 | `git_ops.py` | snapshot pinning, worktree isolation, ordered integration, ref/bundle export |
 | `verification.py` | declared gates, local and container backends, outcome classification |
 | `optimization.py` | relations, bounds, greedy baselines, exhaustive reference, adaptive search |
+| `solver.py` | CP-SAT certified upper bound with constraint provenance ([model](docs/13-cp-sat-bounds.md)) |
 | `store.py` | SQLite evidence cache and run persistence with composite cache identity |
 | `runner.py` | orchestration, fresh re-verification, report building and rendering |
 | `cli.py` | `inspect`, `optimize`, `verify`, `resume`, `report` |
@@ -146,7 +148,8 @@ Further reading: [formal model](docs/01-formal-model.md),
 [verification](docs/04-verification.md), [optimization](docs/05-optimization.md),
 [runtime state](docs/06-runtime-state.md), [benchmarks](docs/07-benchmarks.md),
 [roadmap](docs/08-roadmap.md), [references](docs/09-references.md),
-[implementation status](docs/10-implementation-status.md), [provider seam](docs/12-provider-seam.md).
+[implementation status](docs/10-implementation-status.md), [provider seam](docs/12-provider-seam.md),
+[CP-SAT bounds](docs/13-cp-sat-bounds.md).
 
 ## Safety
 

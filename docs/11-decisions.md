@@ -36,6 +36,12 @@ also not admissible under the declared policies, so it is out of scope rather th
 
 ## ADR-003 — The certified upper bound is matching-based, and stays at K without relations
 
+> **Superseded in part by [ADR-011](#adr-011--a-cp-sat-bound-is-certifying-only-through-its-provenance-filter)**
+> for the *derivation* of the bound. The rule below that observed failing subsets never raise a
+> bound is unchanged: ADR-011 only admits failures it can prove over the whole declared order
+> space, which is a strictly narrower use of the same evidence. The matching bound remains the
+> fallback whenever the solver is unavailable, unsolved or inconsistent.
+
 **Decision.** Compute the bound as a greedy maximal matching over the incompatibility graph plus
 must-exclude and broken-dependency propagation. Never derive a bound from observed failing
 subsets.
@@ -46,8 +52,8 @@ containing S can pass" is unsound, and so is "the PR failed alone, so it cannot 
 
 **Cost.** With no declared relations the upper bound equals K, so a six-PR repository reports a
 certified gap even when four PRs verify. Reports say so explicitly rather than dressing up an
-estimate as a bound. Milestone 2's CP-SAT model improves this only where real constraints are
-declared or proven.
+estimate as a bound. The CP-SAT model in ADR-011 improves this only where real constraints are
+declared or provable.
 
 ---
 
@@ -150,3 +156,32 @@ search provably cannot depend on provenance
 remote snapshot costs a clone/fetch and some disk. That cost buys offline replay, which the
 benchmark protocol requires anyway. An unimplemented provider fails loudly instead of letting a
 run proceed against an unintended source.
+
+---
+
+## ADR-011 — A CP-SAT bound is certifying only through its provenance filter
+
+**Decision.** Certify the upper bound by maximising `Σ x_i` over a CP-SAT model containing only
+`explicit` (declared) and `proven` (conclusively established over the whole declared order space)
+constraints. Record `heuristic` constraints in the report and keep them out of the model. Enable
+the solver by default, and fall back to the matching bound whenever the model is unavailable,
+unsolved, or inconsistent with a verified incumbent — reporting the degradation every time.
+
+**Reason.** The matching bound certifies K with no declared relations, which on the six-PR demo
+meant certifying 6 while 4 verify: a gap no amount of search could close. A CP-SAT model over the
+declared relations is a relaxation, so its maximum is a valid upper bound and combines
+incompatibilities, dependencies and all-or-nothing groups exactly.
+
+The soundness risk is not in the solver but in what is fed to it. Under `permutation` ordering the
+explored orders are a **sample** (`max_permutations_per_subset`), so "subset S failed" is not even
+expressible: the same set may pass in an order the search never tried. Certifying such a no-good
+could exclude the true optimum. Under `canonical` ordering a set has exactly one candidate order,
+so a conclusive failure does prove that set infeasible. Encoding the distinction as provenance and
+admitting only two classes is what makes the bound sound; an off switch could not.
+
+**Cost.** `ortools` is a ~30 MB compiled dependency (wheels for cp312 and cp313, import 0.23 s).
+Measured on the demo, canonical `final`: bound 6 → 4 and `FEASIBLE` → `OPTIMAL`, with evaluation
+counts unchanged. The permutation rows stay at 6 with zero certified constraints, which is the
+rule refusing to certify sampled evidence rather than a solver weakness. Higher-order prohibitions
+and duplicate/supersession policies are not modelled, so the bound is exact only over what the
+declared problem expresses.
