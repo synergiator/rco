@@ -202,29 +202,32 @@ PRs. Without a token the provider includes all of them and says so in the report
   It resolves, fetches and materialises a real public repository and asserts every reported head
   is a local commit. Normal CI never depends on it.
 
-## Proposed ADR
+## Accepted ADR
 
-> **ADR-011 — Untrusted PR state is fetched as Git refs; the REST API only annotates.**
->
-> **Decision.** The GitHub provider materialises commits with one wildcard `git fetch` of
-> `refs/pull/*/head` into a provider-owned bare clone, and uses the REST API solely to add
-> what Git cannot express: state (open/merged/closed), the draft flag and the PR title. Same
-> head refs, same commit reachability. `git_ops` metadata functions and the local-`refs` path are
-> shared with the local provider, so a `PullRequest` for a given `(base, head)` pair is
-> identical whichever provider produced it. When the API is unavailable the snapshot degrades to
-> Git-only, is **wider** (merged and closed heads included) and carries that fact in
-> `report.search.notes` and `inspect.findings`.
->
-> **Reason.** A token requirement would exclude the common case (public repositories, CI
-> without secrets) and make reproducibility depend on a secret. Anything that can be derived
-> from immutable SHAs is derived locally and cached by SHA, so the derivation cannot go stale.
-> The one thing Git genuinely cannot know — whether a head is still an open PR — is either
-> answered by the API or declared as unknown; it is never guessed. Over-reporting candidates is
-> the failure direction that keeps RCO's invariant ("never claim an optimum without proof")
-> intact: an unverified extra candidate cannot make a reported result wrong, only weaker.
->
-> **Cost.** A token-less snapshot of a busy repository includes merged and closed heads, so the
-> search space is larger than the open queue and reports must be read with the caveat attached.
-> The cache holds a full bare clone (2.5 MB for a small project; proportionally more for a large
-> one) plus a metadata memo. The API path is exercised only against a fake transport in the
-> default suite; the real path is the opt-in `network` test.
+Recorded as **ADR-012** in [`11-decisions.md`](11-decisions.md), together with the reason the
+token-free limitation is published rather than guessed away.
+
+**Untrusted PR state is fetched as Git refs; the REST API only annotates.**
+
+**Decision.** The GitHub provider materialises commits with one wildcard `git fetch` of
+`refs/pull/*/head` into a provider-owned bare clone, and uses the REST API solely to add
+what Git cannot express: state (open/merged/closed), the draft flag and the PR title. Same
+head refs, same commit reachability. `git_ops` metadata functions and the local-`refs` path are
+shared with the local provider, so a `PullRequest` for a given `(base, head)` pair is
+identical whichever provider produced it. When the API is unavailable the snapshot degrades to
+Git-only, is **wider** (merged and closed heads included) and carries that fact in
+`report.search.notes` and `inspect.findings`.
+
+**Reason.** A token requirement would exclude the common case (public repositories, CI
+without secrets) and make reproducibility depend on a secret. Anything that can be derived
+from immutable SHAs is derived locally and cached by SHA, so the derivation cannot go stale.
+The one thing Git genuinely cannot know — whether a head is still an open PR — is either
+answered by the API or declared as unknown; it is never guessed. Over-reporting candidates is
+the failure direction that keeps RCO's invariant ("never claim an optimum without proof")
+intact: an unverified extra candidate cannot make a reported result wrong, only weaker.
+
+**Cost.** A token-less snapshot of a busy repository includes merged and closed heads, so the
+search space is larger than the open queue and reports must be read with the caveat attached.
+The cache holds a full bare clone (2.5 MB for a small project; proportionally more for a large
+one) plus a metadata memo. The API path is exercised only against a fake transport in the
+default suite; the real path is the opt-in `network` test.

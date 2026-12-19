@@ -16,12 +16,20 @@ page.
 
 ## Implementation decisions worth knowing
 
-**Snapshot population.** Milestone 1 ingests *local* repositories only, with candidate PRs
-found at `refs/heads/pr/<id>`. Passing a GitHub URL fails with an explicit message rather than
-silently cloning something unverifiable. Paginated GitHub ingestion with fork refs is milestone
-4. The boundary it will plug into is the provider seam described in
-[`12-provider-seam.md`](12-provider-seam.md): a provider yields a snapshot over an already
+**Snapshot population.** Two providers now share one seam
+([`12-provider-seam.md`](12-provider-seam.md)): a provider yields a snapshot over an already
 materialised local repository, so the search cannot depend on where the commits came from.
+
+- `local` (default) reads candidate PRs from `refs/heads/pr/<id>`.
+- `github` materialises a provider-owned bare clone and reads `refs/pull/<n>/head`, which
+  GitHub serves anonymously and which includes heads from forks
+  ([`14-github-provider.md`](14-github-provider.md)). Without a token the API cannot filter
+  merged, closed or draft PRs — those refs survive a merge — and the snapshot reports that
+  limitation rather than implying the PRs are all open.
+
+Both produce the same selection for the same commits, which is asserted rather than assumed:
+`test_optimize_through_github_provider_matches_the_local_provider` compares the selection, the
+status and the snapshot digest across the two providers.
 
 **Merge semantics.** Each candidate gets a fresh detached worktree at the pinned base SHA and
 is integrated with plain `git merge --no-ff`, with fixed identities and dates so commits are
@@ -57,15 +65,16 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **196 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
-integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container backend
-(`test_container.py`, skipped without an engine), property tests against the exhaustive
-reference (`test_properties.py`), the provider seam (`test_providers.py`) and the CP-SAT bound
-(`test_solver.py`).
+Test suite: **241 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
+real-Git integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container
+backend (`test_container.py`, skipped without an engine), property tests against the exhaustive
+reference (`test_properties.py`), the provider seam (`test_providers.py`), the CP-SAT bound
+(`test_solver.py`) and GitHub ingestion (`test_github_provider.py`). The single skip is the
+live-network test, which is opt-in via `RCO_NETWORK=1`.
 
 ```
 $ uv run pytest -q
-196 passed in 89.70s
+241 passed, 1 skipped in 93.79s
 
 $ uv run ruff check .
 All checks passed!
@@ -147,8 +156,11 @@ contains a freshly verified candidate.
 
 ## Known limitations
 
-1. **No GitHub ingestion yet.** Local repositories only. A remote URL fails with an explicit
-   message instead of cloning something it cannot pin reproducibly.
+1. **GitHub ingestion cannot tell open from merged without a token.** `refs/pull/<n>/head`
+   survives a merge and a close, so a token-free snapshot includes every advertised head. The
+   snapshot says so in its notes and `rco inspect` surfaces it; it never claims those PRs are
+   open. With `GITHUB_TOKEN` set, the REST API filters merged, closed and draft PRs and supplies
+   titles. The API path is bounded at 100 pages (10,000 PRs) and reports reaching the bound.
 2. **Upper bounds are exact only over the declared relations and proven evidence.** The CP-SAT
    bound closes the gap when declared relations or conclusive canonical failures constrain the
    problem. With neither, it stays at K, as the permutation demo rows show: 6 certified against
@@ -182,5 +194,6 @@ contains a freshly verified candidate.
   duplicate/supersession relations, environment-sensitive cache invalidation tests.
 - **M3** — BulkPR-Bench track A/B adapters, official scoring, MCon4J and AST-Merging cases,
   baseline comparison reports.
-- **M4** — Paginated GitHub ingestion with fork refs, configuration discovery, offline
-  snapshots and a bounded public-OSS demonstration.
+- **M4 (in progress)** — Paginated GitHub ingestion with fork refs: **done**
+  ([`14-github-provider.md`](14-github-provider.md)). Still open: configuration discovery,
+  explicit offline snapshot export/import as a command, and a bounded public-OSS demonstration.

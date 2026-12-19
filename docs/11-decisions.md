@@ -185,3 +185,30 @@ counts unchanged. The permutation rows stay at 6 with zero certified constraints
 rule refusing to certify sampled evidence rather than a solver weakness. Higher-order prohibitions
 and duplicate/supersession policies are not modelled, so the bound is exact only over what the
 declared problem expresses.
+
+---
+
+## ADR-012 — GitHub ingestion uses refs/pull, and admits when it cannot tell open from merged
+
+**Decision.** Ingest GitHub pull requests from `refs/pull/<n>/head` fetched into a provider-owned
+bare clone, which needs no credentials and includes heads from forks. Use the token-authenticated
+REST API only as optional enrichment. When no token is available, include every advertised head
+and publish the limitation in the snapshot notes and in `rco inspect`, rather than filtering on a
+guess.
+
+**Reason.** `refs/pull/<n>/head` is the only metadata-free source that covers fork PRs, and it
+fetches anonymously (28 refs on a live repository, measured). The API would let the provider filter
+merged, closed and draft PRs and read titles, but requiring a token would make the provider
+unusable in CI and in air-gapped evaluation, and inferring state from refs is impossible: the ref
+survives both merge and close.
+
+The alternative — silently treating every advertised head as open — would misreport the problem
+being optimized. A repository with 40 merged PRs and 2 open ones would look like a 42-way
+selection problem, and the resulting "release candidate" would be built from already-merged work.
+Reporting the limitation keeps the output usable while making its scope explicit.
+
+**Cost.** Token-free runs are restricted to repositories where merged heads do not matter, or where
+the operator accepts the caveat; for a real public-OSS demonstration the token path is the honest
+one. Tokens are read from the environment, redacted from every message and never persisted, so a
+leaked report cannot leak a credential. The cache (`.rco/github-cache` by default) is already
+gitignored.

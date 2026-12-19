@@ -10,8 +10,8 @@ repaired by adding a third PR. Two orders of the same set can differ in outcome.
 that space, verifies every claim by actually merging and running the declared gates, and
 reports **honest bounds** rather than an asserted optimum.
 
-Status: **milestone 1 complete, M2 bounds landed** — a working vertical slice with a
-CP-SAT-certified upper bound. See
+Status: **milestone 1 complete; M2 bounds and M4 GitHub ingestion landed** — a working vertical
+slice with a CP-SAT-certified upper bound and two providers. See
 [implementation status](docs/10-implementation-status.md) for exactly what works, what is
 deliberately absent, and the measured results.
 
@@ -76,8 +76,13 @@ test command — an empty gate list produces `UNRESOLVED`.
 ```yaml
 version: 1
 repository:
+  provider: local               # local | github
   base: main
   include_drafts: false
+  # github:                     # github provider only
+  #   cache_dir: .rco/github-cache
+  #   remote: https://github.com/{owner}/{name}.git
+  #   token_env: GITHUB_TOKEN
 verification:
   policy: final                 # final | incremental
   backend: local                # local | container
@@ -103,8 +108,11 @@ resources:
   network: false
 ```
 
-Candidate PRs come from `refs/heads/pr/<id>` in a local repository. Relations accept
-`must_include`, `must_exclude`, `incompatible`, `depends_on` and `group`.
+Candidate PRs come from `refs/heads/pr/<id>` in a local repository, or from GitHub with
+`provider: github` (`rco inspect --repo owner/name`), which mirrors `refs/pull/<n>/head` into a
+provider-owned clone. Without `GITHUB_TOKEN` the GitHub provider cannot tell merged or closed PRs
+from open ones, and says so in the snapshot notes. Relations accept `must_include`,
+`must_exclude`, `incompatible`, `depends_on` and `group`.
 
 ## Results from the synthetic fixtures
 
@@ -133,7 +141,7 @@ provider → immutable snapshot → optimizer → scheduler → isolated Git mer
 | Module | Responsibility |
 | --- | --- |
 | `models.py` | typed contracts: `Snapshot`, `PullRequest`, `Candidate`, `Evaluation`, `Outcome`, `Status` |
-| `providers/` | where PRs come from: `local` today, selected by name, always yielding a local repository ([seam](docs/12-provider-seam.md)) |
+| `providers/` | where PRs come from: `local` and `github`, selected by name, always yielding a local repository ([seam](docs/12-provider-seam.md), [github](docs/14-github-provider.md)) |
 | `config.py` | declared policy, validation, config and environment digests |
 | `git_ops.py` | snapshot pinning, worktree isolation, ordered integration, ref/bundle export |
 | `verification.py` | declared gates, local and container backends, outcome classification |
@@ -149,7 +157,7 @@ Further reading: [formal model](docs/01-formal-model.md),
 [runtime state](docs/06-runtime-state.md), [benchmarks](docs/07-benchmarks.md),
 [roadmap](docs/08-roadmap.md), [references](docs/09-references.md),
 [implementation status](docs/10-implementation-status.md), [provider seam](docs/12-provider-seam.md),
-[CP-SAT bounds](docs/13-cp-sat-bounds.md).
+[CP-SAT bounds](docs/13-cp-sat-bounds.md), [GitHub provider](docs/14-github-provider.md).
 
 ## Safety
 
