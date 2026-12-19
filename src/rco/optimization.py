@@ -653,6 +653,77 @@ def delta_debug(
     return tuple(current)
 
 
+def _probe_solver_proposal(
+    assessment: BoundAssessment,
+    *,
+    snapshot: Snapshot,
+    config: RunConfig,
+    relations: Relations,
+    canonical: Sequence[str],
+    evaluate: Evaluator,
+    evaluated_sets: set[frozenset[str]],
+    result: SearchResult,
+    budget: int,
+    spent: Callable[[], bool],
+) -> None:
+    """Evaluate the solver's maximal selection as one candidate proposal.
+
+    The proposal is a hypothesis about where a large verified set might be. It is evaluated
+    only when it is larger than the incumbent, has not been evaluated, is admissible under the
+    declared relations, and the budget can pay for every one of its declared orders. A proposal
+    that does not fit is skipped whole: truncating an order list would record a failure the
+    search never honestly observed.
+    """
+    if assessment.source is not BoundSource.SOLVER or not assessment.proposal:
+        return
+    proposal = tuple(assessment.proposal)
+    try:
+        candidate = snapshot.canonical(pr for pr in proposal if pr in canonical)
+    except KeyError:  # pragma: no cover - the pool comes from the same snapshot
+        return
+    incumbent_ids = (
+        tuple(result.incumbent.candidate.ordered_ids) if result.incumbent is not None else ()
+    )
+    viable = (
+        len(candidate) == len(proposal)
+        and relations.admissible(candidate)
+        and len(candidate) > result.lower_bound
+        and tuple(candidate) != incumbent_ids
+        and frozenset(candidate) not in evaluated_sets
+    )
+    if not viable:
+        return
+    orders = order_candidates(candidate, snapshot, config, relations)
+    if not orders:
+        return
+    affordable = budget == 0 or result.evaluations + len(orders) <= budget
+    if not affordable or spent():
+        result.notes.append(
+            "the CP-SAT maximal-selection proposal was not evaluated: "
+            f"{len(orders)} evaluation(s) needed, not affordable within the budget"
+        )
+        return
+    probe = evaluate_subset(
+        candidate,
+        snapshot=snapshot,
+        config=config,
+        relations=relations,
+        evaluate=evaluate,
+        result=result,
+    )
+    if probe is not None and probe.passed:
+        size = len(probe.candidate.ordered_ids)
+        if size > result.lower_bound:
+            result.incumbent = probe
+            result.lower_bound = size
+            result.notes.append("incumbent improved by the CP-SAT maximal-selection proposal")
+        return
+    result.notes.append(
+        "the CP-SAT maximal-selection proposal did not verify; a relaxation maximum is not a "
+        "candidate"
+    )
+
+
 def adaptive_search(
     ids: Sequence[str],
     *,
@@ -696,9 +767,11 @@ def adaptive_search(
     # bound is recomputed: a no-good is certifying only if its scope covers the declared order
     # space, which depends on the ordering policy, not on the call site.
     inner_evaluate = evaluate
+    evaluated_sets: set[frozenset[str]] = set()
 
     def evaluate(order: tuple[str, ...]) -> Evaluation:
         evaluation = inner_evaluate(order)
+        evaluated_sets.add(frozenset(evaluation.candidate.ordered_ids))
         observations.append(
             FailureObservation(
                 ordered_ids=tuple(evaluation.candidate.ordered_ids),
@@ -764,7 +837,38 @@ def adaptive_search(
             result.incumbent = greedy.incumbent
             result.notes.append(f"incumbent improved by {name} greedy")
 
-    # 3. Seeded random subsets, largest first, to escape greedy local optima. Subsets are
+    # 3. A CP-SAT proposal: re-solve the model with the evidence gathered so far and propose
+    # its maximal selection. Proven no-goods make this a different — and usually larger — set
+    # than the whole-set probe, which is the "large promising candidate" role the specification
+    # gives the solver. It is a hypothesis, never a proof, and it runs before the random
+    # sampling below because a solver proposal is a better-targeted single candidate than a
+    # seeded random subset of the same size.
+    observations_at_proposal = len(observations)
+    refreshed = compute_bound(
+        canonical,
+        relations,
+        config=config,
+        observations=observations,
+        incumbent_size=result.lower_bound or None,
+        canonical=canonical,
+    )
+    if refreshed.value <= result.upper_bound:
+        result.bound = refreshed
+        result.upper_bound = refreshed.value
+    _probe_solver_proposal(
+        refreshed,
+        snapshot=snapshot,
+        config=config,
+        relations=relations,
+        canonical=canonical,
+        evaluate=evaluate,
+        evaluated_sets=evaluated_sets,
+        result=result,
+        budget=budget,
+        spent=spent,
+    )
+
+    # 4. Seeded random subsets, largest first, to escape greedy local optima. Subsets are
     # generated deterministically, then each is evaluated in its declared orders.
     rng = random.Random(config.optimization.seed)
     pool = whole or canonical
@@ -795,7 +899,7 @@ def adaptive_search(
                 result.lower_bound = size
                 result.notes.append("incumbent improved by seeded random subset")
 
-    # 4. Repair-by-inclusion around the incumbent: try adding each excluded PR, one inclusion
+    # 5. Repair-by-inclusion around the incumbent: try adding each excluded PR, one inclusion
     # level at a time so an accepted addition is visible to the next level.
     while result.incumbent is not None and not spent():
         chosen = list(result.incumbent.candidate.ordered_ids)
@@ -827,20 +931,22 @@ def adaptive_search(
         if not improved:
             break
 
-    # 5. Status and bounds. Step 4 already re-solved the model; it is solved again only when the
+    # 6. Status and bounds. Step 3 already re-solved the model; it is solved again only when
     # proposal evaluation added evidence. A proven no-good can only tighten a relaxation, so
     # the value never rises: a degraded or higher re-assessment is discarded and the reported
     # bound stays where it was.
     if result.incumbent is not None:
         result.lower_bound = len(result.incumbent.candidate.ordered_ids)
-    revisited = compute_bound(
-        canonical,
-        relations,
-        config=config,
-        observations=observations,
-        incumbent_size=result.lower_bound if result.incumbent is not None else None,
-        canonical=canonical,
-    )
+    revisited = refreshed
+    if len(observations) != observations_at_proposal:
+        revisited = compute_bound(
+            canonical,
+            relations,
+            config=config,
+            observations=observations,
+            incumbent_size=result.lower_bound if result.incumbent is not None else None,
+            canonical=canonical,
+        )
     if revisited.value <= result.upper_bound:
         if revisited.value < result.upper_bound:
             result.upper_bound = revisited.value

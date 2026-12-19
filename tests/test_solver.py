@@ -13,7 +13,7 @@ import itertools
 import pytest
 
 from rco import git_ops, solver
-from rco.config import RunConfig
+from rco.config import BoundSource, RunConfig
 from rco.models import Candidate, Evaluation, Outcome, PullRequest, Snapshot, Status
 from rco.optimization import (
     BoundAssessment,
@@ -586,6 +586,87 @@ def test_search_without_solver_enabled_keeps_the_matching_bound():
     assert result.bound is not None
     assert result.bound.source.value == "matching"
     assert result.upper_bound == 3
+
+
+# --------------------------------------------------------------------------------------
+# Solver proposal (adaptive search step 3)
+# --------------------------------------------------------------------------------------
+
+
+def test_solver_proposal_is_evaluated_and_can_set_the_incumbent():
+    """The model's maximal selection is proposed; a pass makes it the incumbent."""
+    ids = [str(index) for index in range(1, 7)]
+    snapshot = make_snapshot(ids)
+    relations = Relations(incompatible=(("1", "2"),))
+    target = frozenset({"1", "3", "4", "5", "6"})
+    feasible = {target} | {frozenset({pr}) for pr in ids}
+    config = solver_config()
+    result = adaptive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        evaluate=FamilyOracle(feasible),
+        relations=relations,
+    )
+    assert result.lower_bound == 5
+    assert set(result.selected) == set(target)
+    assert any("CP-SAT maximal-selection proposal" in note for note in result.notes)
+    # The declared incompatibility holds, so the bound equals the verified incumbent.
+    assert result.upper_bound == 5
+
+
+def test_solver_proposal_respects_the_evaluation_budget():
+    """A proposal that does not fit the remaining budget is skipped, never truncated."""
+    from rco.optimization import SearchResult, _probe_solver_proposal
+
+    ids = [str(index) for index in range(1, 9)]
+    snapshot = make_snapshot(ids)
+    calls: list[tuple[str, ...]] = []
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        calls.append(order)
+        return Evaluation(candidate=Candidate(order), outcome=Outcome.PASS, duration_ms=0)
+
+    assessment = BoundAssessment(
+        source=BoundSource.SOLVER,
+        value=len(ids),
+        proposal=tuple(ids),
+    )
+    result = SearchResult(status=Status.UNKNOWN, upper_bound=len(ids))
+    result.evaluations = 7
+    _probe_solver_proposal(
+        assessment,
+        snapshot=snapshot,
+        config=solver_config(),
+        relations=Relations(),
+        canonical=snapshot.canonical_ids,
+        evaluate=evaluate,
+        evaluated_sets=set(),
+        result=result,
+        budget=7,
+        spent=lambda: False,
+    )
+    assert calls == [], "a proposal must not consume budget it cannot afford"
+    assert any("not affordable" in note for note in result.notes)
+    assert result.incumbent is None
+
+
+def test_failed_proposal_is_not_promoted_to_a_solution():
+    """A proposal that fails verification leaves the incumbent alone."""
+    ids = [str(index) for index in range(1, 5)]
+    snapshot = make_snapshot(ids)
+    # {1,2,3} passes, {1,2,3,4} does not: the solver proposes all four.
+    feasible = {frozenset({"1", "2", "3"}), frozenset({"1"}), frozenset({"2", "3"})}
+    result = adaptive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=solver_config(),
+        evaluate=FamilyOracle(feasible),
+        relations=Relations(),
+    )
+    assert result.incumbent is not None
+    assert set(result.selected) == {"1", "2", "3"}
+    assert result.upper_bound >= 3
 
 
 # --------------------------------------------------------------------------------------

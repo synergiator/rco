@@ -49,9 +49,31 @@ object, so it is testable on its own.
 
 The implied maximal selection is what the specification asks the solver to contribute to the
 adaptive search ("generate large promising candidates from CP-SAT"). It is a **proposal**: a
-model maximum is not a buildable set. This increment lands the bound and the structured result
-that carries the selection; wiring it into the adaptive search as an evaluated candidate is a
-separate increment, so nothing here spends evaluation budget on it.
+model maximum is not a buildable set, and it is evaluated like any other candidate.
+
+## The proposal path
+
+`adaptive_search` runs the proposal as step 3, after the whole-set probe and the greedy
+baselines and before the seeded random subsets. The model is re-solved with the evidence
+gathered so far, because proven no-goods from the first steps make the proposal a genuinely
+different — and usually larger — set than the whole-set probe. A proposal is evaluated only when
+all of these hold:
+
+- it comes from a solved model with `source == solver`;
+- every proposed identity is in the pool and the set is admissible under the declared relations;
+- it is strictly larger than the current incumbent and has not already been evaluated (the
+  whole-set probe is not repeated under a new name);
+- the budget can pay for **every** declared order of the set. A proposal that does not fit is
+  skipped whole, with a note saying how many evaluations it needed. Truncating an order list
+  would record a failure the search never observed.
+
+A pass makes it the incumbent like any other verified candidate; a failure only adds a note. It
+never changes status, never certifies anything, and never bypasses the fresh re-verification in
+`run_optimize`. On the demo the proposal is evaluated twice, in the two canonical runs, and fails
+verification both times: the relaxation maximum keeps a cross-PR invariant it cannot see. Both
+permutation runs skip it because their model has no certified constraints, so the maximum is the
+whole eligible set, which was already evaluated. Evaluation counts and selected counts are
+identical to the bound-only increment.
 
 ## Provenance
 
@@ -217,7 +239,7 @@ Reading the table:
   bound is exactly the matching bound. Reporting 6 is weaker than reporting 4 and is the only
   defensible number for that policy.
 
-`uv run pytest -q`: **181 passed**. `uv run ruff check .`: clean.
+`uv run pytest -q`: **185 passed**. `uv run ruff check .`: clean.
 
 ## Proposed ADR
 
