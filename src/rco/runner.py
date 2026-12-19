@@ -12,6 +12,7 @@ from typing import Any
 
 from rco import git_ops
 from rco.config import RunConfig, VerificationPolicy
+from rco.errors import RunError
 from rco.models import (
     Candidate,
     Evaluation,
@@ -24,27 +25,6 @@ from rco.models import (
 from rco.optimization import Relations, SearchResult, search
 from rco.store import Store, cache_key
 from rco.verification import BackendUnavailable, Verifier
-
-
-class RunError(RuntimeError):
-    """A run cannot proceed; the operator must act rather than receive a substitute result."""
-
-
-def _resolve_repo_path(repo: str) -> Path:
-    """Resolve a local repository path.
-
-    Remote URLs are rejected explicitly: milestone 1 cannot pin a network snapshot
-    reproducibly, and silently cloning something unverifiable would be worse than failing.
-    """
-    candidate = Path(repo).expanduser()
-    if candidate.is_dir():
-        return candidate.resolve()
-    if repo.startswith(("http://", "https://", "git@", "ssh://", "file://")):
-        raise RunError(
-            f"provider ingestion for {repo} is not implemented in milestone 1; "
-            "clone it locally and pass the path instead"
-        )
-    raise RunError(f"repository not found: {repo}")
 
 
 @dataclass(slots=True)
@@ -330,6 +310,7 @@ def build_report(
             "base_sha": snapshot.base_sha,
             "git_version": snapshot.git_version,
             "config_path": config_path,
+            "provider": config.repository.provider,
         },
         "snapshot": {
             "digest": snapshot.snapshot_digest(),
@@ -433,6 +414,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"# RCO report — {report['repository']['identity']}",
         "",
         f"- base: `{report['repository']['base_ref']}` @ `{report['repository']['base_sha'][:12]}`",
+        f"- provider: `{report['repository'].get('provider', 'local')}`",
         f"- verification policy: `{report['policies']['verification']}`",
         f"- ordering policy: `{report['policies']['ordering']}`",
         f"- mode: `{report['policies']['mode']}`",
@@ -502,6 +484,21 @@ def render_markdown(report: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------------------
 
 
+def _snapshot_through_provider(
+    repo_path: str, base_ref: str | None, config: RunConfig
+) -> Snapshot:
+    """Build the snapshot via the declared provider.
+
+    ``snapshot.repo_path`` is always a materialised local repository, which is the provider
+    contract: everything downstream operates on local Git objects only.
+    """
+    from rco.providers import select_provider
+
+    provider = select_provider(config)
+    locator = provider.resolve(repo_path)
+    return provider.snapshot(locator, config.repository, base_ref)
+
+
 def run_optimize(
     *,
     repo_path: str,
@@ -525,20 +522,14 @@ def run_optimize(
     if max_evaluations_override:
         config.optimization.max_evaluations = max_evaluations_override
 
-    repo = _resolve_repo_path(repo_path)
-    base = base_ref or config.repository.base
     started = time.monotonic()
 
-    snapshot = git_ops.snapshot_local(
-        repo,
-        base,
-        include_drafts=config.repository.include_drafts,
-        include=config.repository.include,
-        exclude=config.repository.exclude,
-    )
+    snapshot = _snapshot_through_provider(repo_path, base_ref, config)
+    repo = Path(snapshot.repo_path)
     if not snapshot.prs:
         raise RunError(
-            f"no candidate refs found in {repo} for refs/heads/pr/*; nothing to optimize"
+            f"provider {config.repository.provider!r} found no candidate PRs for {repo_path}; "
+            "nothing to optimize"
         )
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -770,15 +761,7 @@ def verify_candidate(
     output_dir: Path,
 ) -> list[Evaluation]:
     """``rco verify``: verify explicitly named ordered candidates."""
-    repo = _resolve_repo_path(repo_path)
-    base = base_ref or config.repository.base
-    snapshot = git_ops.snapshot_local(
-        repo,
-        base,
-        include_drafts=config.repository.include_drafts,
-        include=config.repository.include,
-        exclude=config.repository.exclude,
-    )
+    snapshot = _snapshot_through_provider(repo_path, base_ref, config)
     output_dir.mkdir(parents=True, exist_ok=True)
     work_root = output_dir / "worktrees"
     if work_root.exists():
@@ -810,15 +793,7 @@ def verify_candidate(
 
 def inspect_repository(repo_path: str, base_ref: str | None, config: RunConfig) -> dict[str, Any]:
     """``rco inspect``: describe eligibility and whether verification is declared."""
-    repo = _resolve_repo_path(repo_path)
-    base = base_ref or config.repository.base
-    snapshot = git_ops.snapshot_local(
-        repo,
-        base,
-        include_drafts=config.repository.include_drafts,
-        include=config.repository.include,
-        exclude=config.repository.exclude,
-    )
+    snapshot = _snapshot_through_provider(repo_path, base_ref, config)
     from rco.verification import backend_available
 
     findings: list[str] = []
@@ -848,6 +823,7 @@ def inspect_repository(repo_path: str, base_ref: str | None, config: RunConfig) 
     return {
         "repository": snapshot.repo_identity,
         "path": snapshot.repo_path,
+        "provider": config.repository.provider,
         "base_ref": snapshot.base_ref,
         "base_sha": snapshot.base_sha,
         "total_open_prs": snapshot.total_open_prs,

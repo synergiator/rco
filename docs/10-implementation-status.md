@@ -14,11 +14,14 @@ page.
 | `rco resume` | Re-runs against the same output directory. Snapshot and completed evaluations are reusable; the search proposal sequence restarts, because checkpointed optimizer state is M2. |
 | `rco report` | Renders a persisted `report.json` as Markdown, or dumps it as JSON. |
 
-## Implementation decisions worth knowing**Snapshot population.** Milestone 1 ingests *local* repositories only, with candidate PRs
+## Implementation decisions worth knowing
+
+**Snapshot population.** Milestone 1 ingests *local* repositories only, with candidate PRs
 found at `refs/heads/pr/<id>`. Passing a GitHub URL fails with an explicit message rather than
 silently cloning something unverifiable. Paginated GitHub ingestion with fork refs is milestone
-4; the provider boundary is isolated in `runner._resolve_repo_path` and `git_ops.snapshot_local`
-so the search does not change when it arrives.
+4. The boundary it will plug into is the provider seam described in
+[`12-provider-seam.md`](12-provider-seam.md): a provider yields a snapshot over an already
+materialised local repository, so the search cannot depend on where the commits came from.
 
 **Merge semantics.** Each candidate gets a fresh detached worktree at the pinned base SHA and
 is integrated with plain `git merge --no-ff`, with fixed identities and dates so commits are
@@ -54,14 +57,14 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **122 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
+Test suite: **141 tests** — unit (`test_models.py`), CLI contract (`test_cli.py`), real-Git
 integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container backend
-(`test_container.py`, skipped without an engine) and property tests against the exhaustive
-reference (`test_properties.py`).
+(`test_container.py`, skipped without an engine), property tests against the exhaustive
+reference (`test_properties.py`) and the provider seam (`test_providers.py`).
 
 ```
 $ uv run pytest -q
-122 passed in 77.46s
+141 passed in 83.67s
 
 $ uv run ruff check .
 All checks passed!

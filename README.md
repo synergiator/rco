@@ -132,6 +132,7 @@ provider → immutable snapshot → optimizer → scheduler → isolated Git mer
 | Module | Responsibility |
 | --- | --- |
 | `models.py` | typed contracts: `Snapshot`, `PullRequest`, `Candidate`, `Evaluation`, `Outcome`, `Status` |
+| `providers/` | where PRs come from: `local` today, selected by name, always yielding a local repository ([seam](docs/12-provider-seam.md)) |
 | `config.py` | declared policy, validation, config and environment digests |
 | `git_ops.py` | snapshot pinning, worktree isolation, ordered integration, ref/bundle export |
 | `verification.py` | declared gates, local and container backends, outcome classification |
@@ -145,7 +146,7 @@ Further reading: [formal model](docs/01-formal-model.md),
 [verification](docs/04-verification.md), [optimization](docs/05-optimization.md),
 [runtime state](docs/06-runtime-state.md), [benchmarks](docs/07-benchmarks.md),
 [roadmap](docs/08-roadmap.md), [references](docs/09-references.md),
-[implementation status](docs/10-implementation-status.md).
+[implementation status](docs/10-implementation-status.md), [provider seam](docs/12-provider-seam.md).
 
 ## Safety
 

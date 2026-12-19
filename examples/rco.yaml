@@ -1,5 +1,7 @@
 version: 1
 repository:
+  # Where candidate PRs come from. Only "local" is implemented; see docs/12-provider-seam.md.
+  provider: local
   base: main
   include_drafts: false
   include: []

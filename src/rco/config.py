@@ -14,6 +14,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from rco.errors import ConfigError
 from rco.models import digest
 
 CONFIG_VERSION = 1
@@ -46,6 +47,9 @@ class Backend(StrEnum):
 class RepositoryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    #: Where candidate PRs come from. Registered providers are listed by
+    #: ``rco.providers.select_provider``; an unregistered name is an error, never a fallback.
+    provider: str = "local"
     base: str = "main"
     include_drafts: bool = False
     exclude: list[str] = Field(default_factory=list)
@@ -144,10 +148,6 @@ class RunConfig(BaseModel):
                 "network": self.resources.network,
             }
         )
-
-
-class ConfigError(ValueError):
-    """Configuration is unusable; the caller must stop rather than substitute a no-op."""
 
 
 KNOWN_TOP_LEVEL = {"version", "repository", "verification", "optimization", "resources"}

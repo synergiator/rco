@@ -130,7 +130,7 @@ def test_missing_candidate_refs_is_an_error(tmp_path):
     (repo.path / "README.md").write_text("base\n", encoding="utf-8")
     git_ops.run_git(["add", "-A"], repo.path)
     git_ops.run_git(["commit", "-q", "-m", "base"], repo.path)
-    with pytest.raises(RunError, match="no candidate refs"):
+    with pytest.raises(RunError, match="found no candidate PRs"):
         run_optimize(
             repo_path=str(repo.path),
             base_ref="main",
