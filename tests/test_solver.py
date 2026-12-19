@@ -780,3 +780,66 @@ def test_interactions_fixture_bound_tightens_to_the_optimum(repo_factory, tmp_pa
     assert bound["heuristic_constraint_count"] == 0
     # Additive report shape: the pre-existing keys are untouched.
     assert {"lower_bound", "upper_bound", "certified_absolute_gap"} <= set(report["search"])
+
+
+def test_report_separates_certified_from_estimated_gaps(repo_factory, tmp_path):
+    """An informed bound reports no estimate; an unconstrained one reports only an estimate.
+
+    ``docs/06-runtime-state.md`` requires the two to stay distinguishable. The canonical run
+    certifies its bound, so the estimated gap must be absent rather than equal to the certified
+    one, and an external oracle gap must stay unknown because RCO never consults one.
+    """
+    repo = repo_factory(fixtures.build_interactions_demo)
+    report, _ = run_optimize(
+        repo_path=str(repo),
+        base_ref="main",
+        config=solver_config("canonical"),
+        config_path=None,
+        output_dir=tmp_path / "certified",
+    )
+    gaps = report["search"]["gaps"]
+    assert gaps["upper_bound_is_informed"] is True
+    assert gaps["certifying_constraint_count"] >= 1
+    assert gaps["certified"] == report["search"]["certified_absolute_gap"]
+    assert gaps["estimated"] is None
+    assert gaps["estimated_relative_percent"] is None
+    assert gaps["external_oracle"] is None
+
+
+def test_uncertified_bound_is_labelled_an_estimate(repo_factory, tmp_path):
+    """A permutation run is uninformed: K is a sound bound, but the gap is only an estimate."""
+    repo = repo_factory(fixtures.build_interactions_demo)
+    report, _ = run_optimize(
+        repo_path=str(repo),
+        base_ref="main",
+        config=solver_config("permutation"),
+        config_path=None,
+        output_dir=tmp_path / "estimated",
+    )
+    gaps = report["search"]["gaps"]
+    assert gaps["upper_bound_is_certifying"] is True
+    assert gaps["upper_bound_is_informed"] is False
+    assert gaps["certifying_constraint_count"] == 0
+    assert gaps["estimated"] == report["search"]["upper_bound"] - report["search"]["lower_bound"]
+    assert gaps["estimated"] > 0
+    assert gaps["external_oracle"] is None
+    # The markdown must say so in words, or a reader sees a number and assumes a proof.
+    from rco.runner import render_markdown
+
+    rendered = render_markdown(report)
+    assert "estimated gap" in rendered
+    assert "not a proof" in rendered  # the row must say so, not just a number
+
+
+def test_certifying_bound_renders_no_estimate_row(repo_factory, tmp_path):
+    repo = repo_factory(fixtures.build_interactions_demo)
+    report, _ = run_optimize(
+        repo_path=str(repo),
+        base_ref="main",
+        config=solver_config("canonical"),
+        config_path=None,
+        output_dir=tmp_path / "rendered",
+    )
+    from rco.runner import render_markdown
+
+    assert "estimated gap" not in render_markdown(report)

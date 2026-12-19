@@ -65,7 +65,7 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **241 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
+Test suite: **244 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
 real-Git integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container
 backend (`test_container.py`, skipped without an engine), property tests against the exhaustive
 reference (`test_properties.py`), the provider seam (`test_providers.py`), the CP-SAT bound
@@ -74,7 +74,7 @@ live-network test, which is opt-in via `RCO_NETWORK=1`.
 
 ```
 $ uv run pytest -q
-241 passed, 1 skipped in 93.79s
+244 passed, 1 skipped in 124.31s
 
 $ uv run ruff check .
 All checks passed!
@@ -100,6 +100,23 @@ confirmed independently by `exhaustive_search` over the same snapshot, which fin
 
 The permutation rows staying at 6 with zero certified constraints is the provenance rule
 working: the explored orders are a sample, so a failure over them cannot certify anything.
+
+Those two rows also exercise the gap classification `docs/06-runtime-state.md` requires.
+`search.gaps` separates:
+
+| field | meaning |
+| --- | --- |
+| `certified` | `upper_bound - lower_bound` where constraints narrowed the bound |
+| `estimated` | the same arithmetic over an uninformed bound, explicitly not a proof |
+| `external_oracle` | always `null` here; RCO never consults a reference optimum |
+
+A bound of `K` is sound — `docs/06` allows it — but no constraint produced it, so its gap is
+labelled an estimate and `report.md` says "remaining room, not a proof" in the row itself. The
+informed rows carry only the certified gap. This is asserted in
+`tests/test_solver.py::test_report_separates_certified_from_estimated_gaps` and its two
+companions, one of which caught this distinction being drawn from the bound's *source* instead
+of from whether any constraint informed it: a permutation-mode solver bound with zero constraints
+was briefly labelled certifying.
 
 The two `incremental` rows are the ordering-policy demonstration: the same six PRs, the same
 verification gates, and a one-PR difference caused only by which order the prefix chain takes.

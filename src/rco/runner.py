@@ -348,6 +348,7 @@ def build_report(
             "certified_absolute_gap": result.certified_gap,
             "optimality_gap_percent": result.relative_gap_percent,
             "certified_relative_gap_percent": result.relative_gap_percent,
+            "gaps": _gap_block(result),
             "reason": result.reason,
             "notes": notes,
             "proofs": result.proofs,
@@ -446,6 +447,61 @@ def _exclusion_reason(pr_id: str, selected: set[str], relations: Relations) -> s
 # --------------------------------------------------------------------------------------
 
 
+def _gap_block(result: SearchResult) -> dict[str, Any]:
+    """Separate the certified gap from what is only an estimate.
+
+    ``docs/06-runtime-state.md`` requires estimated gaps, certified bounds and external oracle
+    gaps to stay distinguishable, because they are different claims and one number invites
+    reading an estimate as proof.
+
+    The distinction drawn here is whether the bound is *informed* by anything. A bound of
+    ``K`` -- the candidate count -- is still a sound upper bound, which ``docs/06`` explicitly
+    allows, but no constraint justified it: it says only "nothing is excluded", and the gap it
+    leaves is the search's remaining room to improve. That is reported as ``estimated``, with
+    ``upper_bound_is_certifying`` true because the bound itself is not wrong. A bound that
+    excludes candidates by declared or proven constraints is genuinely informed, and its gap is
+    certified with no estimate alongside it.
+
+    ``external_oracle`` is always ``None`` here: RCO runs blind by design, so no reference
+    optimum is consulted. Benchmark adapters (M3) fill it, on the oracle-aware track only.
+    """
+    upper, lower = result.upper_bound, result.lower_bound
+    block = result.bound
+    constraints = block.certified_constraint_count if block is not None else 0
+    informed = constraints > 0 or (block is not None and block.degraded)
+    gap = max(upper - lower, 0)
+    estimated = gap if upper > 0 and not informed else None
+    return {
+        "certified": result.certified_gap,
+        "certified_relative_percent": result.relative_gap_percent,
+        "estimated": estimated,
+        "estimated_relative_percent": (
+            round(100.0 * estimated / upper, 4) if estimated is not None and upper > 0 else None
+        ),
+        "external_oracle": None,
+        # The bound is sound either way; this flag says whether constraints informed it.
+        "upper_bound_is_certifying": True,
+        "upper_bound_is_informed": informed,
+        "certifying_constraint_count": constraints,
+    }
+
+
+def _estimate_rows(search_block: dict[str, Any]) -> list[str]:
+    """Render the estimated gap only when no constraint informed the bound.
+
+    When declared or proven constraints produced the bound, the certified row already carries
+    the whole claim; repeating the same number as an estimate would read as a second opinion.
+    """
+    gaps = search_block.get("gaps") or {}
+    if gaps.get("upper_bound_is_informed") or gaps.get("estimated") is None:
+        return []
+    return [
+        f"| estimated gap | {gaps['estimated']} "
+        f"({gaps.get('estimated_relative_percent')} %) — no declared or proven constraint "
+        "narrowed the bound, so this is remaining room, not a proof |"
+    ]
+
+
 def _bound_source_line(search_block: dict[str, Any]) -> str:
     """One-line provenance for the bound row, tolerant of reports without a bound block."""
     block = search_block.get("bound") or {}
@@ -486,6 +542,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"({_bound_source_line(search_block)}) |",
         f"| certified gap | {search_block['certified_absolute_gap']}"
         f" ({search_block['certified_relative_gap_percent']} %) |",
+        *_estimate_rows(search_block),
         f"| base verification | {report['base_verification']['outcome']} |",
         f"| evaluations | {report['accounting']['candidate_evaluations']}"
         f" (cache hits {report['accounting']['cache_hits']}) |",
