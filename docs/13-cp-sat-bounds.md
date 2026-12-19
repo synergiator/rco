@@ -108,6 +108,10 @@ first two may restrict exact search."*
 - **A recorded order that is not the canonical order of its own identities** — evidence about a
   permutation, classified `heuristic` even under canonical ordering. This keeps the classifier
   honest if an evaluator ever reports a reordered candidate.
+- **No canonical order supplied** — with no snapshot order there is no way to show that a
+  recorded assignment *is* the declared order space of its subset, so nothing is proven. A
+  guessed order could certify a no-good for an assignment the search never evaluated, so the
+  evidence is recorded as `heuristic` and the bound comes from declared relations alone.
 
 Dropping a proven no-good only relaxes the model further, so `solver.max_no_goods` (default
 2000) caps model size without affecting soundness.
@@ -239,7 +243,7 @@ Reading the table:
   bound is exactly the matching bound. Reporting 6 is weaker than reporting 4 and is the only
   defensible number for that policy.
 
-`uv run pytest -q`: **185 passed**. `uv run ruff check .`: clean.
+`uv run pytest -q`: **186 passed**. `uv run ruff check .`: clean.
 
 ## Proposed ADR
 

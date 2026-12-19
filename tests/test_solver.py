@@ -403,6 +403,25 @@ def test_classify_reordered_failure_is_heuristic_under_canonical():
     assert heuristic == (("2", "1"),)
 
 
+def test_evidence_without_a_canonical_order_is_never_proven():
+    """Without the snapshot order, no observation can be shown to be the declared order space.
+
+    Guessing the order could certify a no-good for an assignment the search never evaluated,
+    so the bound is computed from declared relations alone and the evidence is recorded unused.
+    """
+    observations = [
+        FailureObservation(ordered_ids=("1", "2"), conclusive=True),
+        FailureObservation(ordered_ids=("1", "3"), conclusive=True),
+        FailureObservation(ordered_ids=("2", "3"), conclusive=True),
+    ]
+    unproven = compute_bound(
+        ["1", "2", "3"], Relations(), config=solver_config(), observations=observations
+    )
+    assert unproven.certified_constraint_count == 0
+    assert unproven.heuristic_constraint_count == 3
+    assert unproven.value == 3
+
+
 def test_permutation_no_goods_do_not_lower_the_certified_bound():
     """Same failures under both policies: only canonical evidence may tighten the bound."""
     ids = ["1", "2", "3", "4", "5", "6"]
@@ -412,10 +431,18 @@ def test_permutation_no_goods_do_not_lower_the_certified_bound():
         FailureObservation(ordered_ids=("1", "2"), conclusive=True),
     ]
     canonical = compute_bound(
-        ids, Relations(), config=solver_config("canonical"), observations=observations
+        ids,
+        Relations(),
+        config=solver_config("canonical"),
+        observations=observations,
+        canonical=ids,
     )
     permutation = compute_bound(
-        ids, Relations(), config=solver_config("permutation"), observations=observations
+        ids,
+        Relations(),
+        config=solver_config("permutation"),
+        observations=observations,
+        canonical=ids,
     )
     assert canonical.value < len(ids), "conclusive canonical failures must tighten the bound"
     assert permutation.value == len(ids), "sampled-order failures must not tighten the bound"
@@ -471,6 +498,7 @@ def test_bound_assessment_classification_is_reported():
         Relations(incompatible=(("1", "2"),)),
         config=solver_config(),
         observations=[FailureObservation(ordered_ids=("3",), conclusive=True)],
+        canonical=["1", "2", "3"],
     )
     payload = assessment.to_dict()
     assert payload["source"] == "solver"

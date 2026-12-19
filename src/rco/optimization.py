@@ -214,6 +214,11 @@ def compute_bound(
     ``observations`` are complete evaluated assignments. Only conclusive failures whose scope
     covers the declared order space become ``proven`` no-goods; everything else is recorded as
     ``heuristic`` and kept out of the certified model.
+
+    ``canonical`` is the order identities take in the run's snapshot, and it is what decides
+    whether an evaluated assignment *is* the declared order space of its subset. Without it no
+    observation can be proven, so evidence is recorded and left unused: guessing the order could
+    certify a no-good for an assignment the search never evaluated.
     """
     fallback = independent_set_upper_bound(ids, relations)
     solver_config = config.optimization.solver if config is not None else SolverConfig()
@@ -230,7 +235,7 @@ def compute_bound(
 
     proven, heuristic = classify_failures(
         observations,
-        canonical=tuple(canonical) if canonical is not None else _canonical_order(ids),
+        canonical=tuple(canonical) if canonical is not None else (),
         ordering=str(config.optimization.ordering),
         limit=solver_config.max_no_goods,
     )
@@ -290,19 +295,6 @@ def compute_bound(
         detail=result.detail,
         proposal=result.selection,
     )
-
-
-def _canonical_order(ids: Sequence[str]) -> tuple[str, ...]:
-    """Order identities the way ``Snapshot.canonical`` does for unknown snapshots.
-
-    The solver only needs a stable total order to recognise the canonical assignment; numeric
-    identities sort naturally, and the fallback keeps arbitrary identities deterministic.
-    """
-    def sort_key(pr_id: str) -> tuple[int, int | str, str]:
-        return (0, int(pr_id), pr_id) if pr_id.isdigit() else (1, 0, pr_id)
-
-    return tuple(sorted(dict.fromkeys(ids), key=sort_key))
-
 
 
 # --------------------------------------------------------------------------------------
