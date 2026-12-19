@@ -196,6 +196,41 @@ def test_solver_bound_never_below_exhaustive_optimum(
         assert bound.value >= len(exact.selected)
 
 
+@pytest.mark.parametrize("ordering", ["canonical", "permutation"])
+@pytest.mark.parametrize("name", sorted(FIXTURE_FAMILIES))
+def test_search_bound_never_below_exhaustive_optimum(
+    name: str, ordering: str, fixture_snapshots: dict[str, Snapshot]
+):
+    """The bound the search actually reports must cover the optimum, after tightening.
+
+    ``adaptive_search`` recomputes the bound from the evidence it gathered, so this covers the
+    tightening path rather than the cold solve: a no-good that excluded the true optimum would
+    surface here as a reported bound below the exhaustive result.
+    """
+    snapshot = fixture_snapshots[name]
+    _, family = FIXTURE_FAMILIES[name]
+    config = solver_config(ordering, max_permutations_per_subset=8, max_evaluations=400)
+    exact = exhaustive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        evaluate=FamilyOracle(family(list(snapshot.canonical_ids))),
+        relations=Relations(),
+    )
+    result = adaptive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        evaluate=FamilyOracle(family(list(snapshot.canonical_ids))),
+        relations=Relations(),
+    )
+    assert exact.status is Status.OPTIMAL
+    assert result.upper_bound >= exact.lower_bound
+    assert result.upper_bound >= result.lower_bound
+    if result.bound is not None:
+        assert result.bound.value == result.upper_bound
+
+
 @pytest.mark.parametrize("seed", range(8))
 def test_solver_bound_sound_on_synthetic_families(seed: int):
     """Random non-monotone families: the bound must still cover the exhaustive optimum."""

@@ -128,9 +128,10 @@ Dropping a proven no-good only relaxes the model further, so `solver.max_no_good
 3. Heuristic constraints are excluded, because a no-good from sampled orders *can* exclude the
    true optimum; that is exactly the failure mode that would make the bound unsound.
 
-A test asserts the resulting inequality directly against the independent reference:
-`compute_bound(...).value >= exhaustive_search(...).lower_bound` for every fixture in
-`tests/test_solver.py::FIXTURE_FAMILIES`, under both ordering policies.
+Two tests assert the resulting inequality directly against the independent reference for every
+fixture in `tests/test_solver.py::FIXTURE_FAMILIES`, under both ordering policies: the cold solve
+(`compute_bound(...).value >= exhaustive_search(...).lower_bound`) and the bound the search
+actually reports after tightening its model with the evidence it gathered.
 
 ## Determinism
 
@@ -243,7 +244,7 @@ Reading the table:
   bound is exactly the matching bound. Reporting 6 is weaker than reporting 4 and is the only
   defensible number for that policy.
 
-`uv run pytest -q`: **186 passed**. `uv run ruff check .`: clean.
+`uv run pytest -q`: **196 passed**. `uv run ruff check .`: clean.
 
 ## Proposed ADR
 
