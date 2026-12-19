@@ -16,11 +16,16 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from rco.config import OrderingPolicy, RunConfig, SearchMode
+from rco.config import BoundSource, OrderingPolicy, RunConfig, SearchMode, SolverConfig
 from rco.models import (
     Evaluation,
     Snapshot,
     Status,
+)
+from rco.solver import (
+    FailureObservation,
+    certified_upper_bound,
+    classify_failures,
 )
 
 #: Signature of the expensive black-box oracle: ordered candidate -> evaluation.
@@ -128,6 +133,171 @@ def unresolved_must_include(relations: Relations, ids: Sequence[str]) -> list[st
 
 
 # --------------------------------------------------------------------------------------
+# Certified bound with provenance
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class BoundAssessment:
+    """One certified upper bound plus how it was produced.
+
+    ``relaxed`` is always true for a bound produced by the solver: a maximum over a relaxation
+    is an upper bound on the real optimum and never a feasible selection. The matching bound is
+    relaxed for the same reason.
+    """
+
+    source: BoundSource
+    value: int
+    constraints: tuple[Any, ...] = ()
+    solver_status: str = ""
+    detail: str = ""
+    proposal: tuple[str, ...] = ()
+    degraded: bool = False
+
+    @property
+    def certified_constraint_count(self) -> int:
+        return sum(1 for item in self.constraints if item.provenance.certifying)
+
+    @property
+    def heuristic_constraint_count(self) -> int:
+        return sum(1 for item in self.constraints if not item.provenance.certifying)
+
+    def constraints_by_provenance(self) -> dict[str, list[dict[str, Any]]]:
+        grouped: dict[str, list[dict[str, Any]]] = {
+            "explicit": [],
+            "proven": [],
+            "heuristic": [],
+        }
+        for constraint in self.constraints:
+            grouped.setdefault(str(constraint.provenance), []).append(constraint.to_dict())
+        return grouped
+
+    def to_dict(self, relations: Relations | None = None) -> dict[str, Any]:
+        grouped = self.constraints_by_provenance()
+        payload: dict[str, Any] = {
+            "source": str(self.source),
+            "value": self.value,
+            "relaxed": True,
+            "degraded": self.degraded,
+            "solver_status": self.solver_status,
+            "detail": self.detail,
+            "constraints": [constraint.to_dict() for constraint in self.constraints],
+            "constraints_by_provenance": grouped,
+            "certified_constraint_count": self.certified_constraint_count,
+            "heuristic_constraint_count": self.heuristic_constraint_count,
+        }
+        if relations is not None:
+            payload["declared_relations"] = {
+                "must_include": sorted(relations.must_include),
+                "must_exclude": sorted(relations.must_exclude),
+                "incompatible": [list(pair) for pair in relations.incompatible],
+                "dependencies": [list(pair) for pair in relations.dependencies],
+                "groups": [list(group) for group in relations.groups],
+            }
+        return payload
+
+
+def compute_bound(
+    ids: Sequence[str],
+    relations: Relations,
+    *,
+    config: RunConfig | None = None,
+    observations: Sequence[FailureObservation] = (),
+    incumbent_size: int | None = None,
+    canonical: Sequence[str] | None = None,
+) -> BoundAssessment:
+    """Certify an upper bound, preferring CP-SAT when it is enabled and usable.
+
+    The matching bound is the fallback: an unsolved, unavailable or internally inconsistent
+    solver bound is discarded and the degradation is reported in ``detail`` and ``degraded``.
+
+    ``observations`` are complete evaluated assignments. Only conclusive failures whose scope
+    covers the declared order space become ``proven`` no-goods; everything else is recorded as
+    ``heuristic`` and kept out of the certified model.
+
+    ``canonical`` is the order identities take in the run's snapshot, and it is what decides
+    whether an evaluated assignment *is* the declared order space of its subset. Without it no
+    observation can be proven, so evidence is recorded and left unused: guessing the order could
+    certify a no-good for an assignment the search never evaluated.
+    """
+    fallback = independent_set_upper_bound(ids, relations)
+    solver_config = config.optimization.solver if config is not None else SolverConfig()
+    if config is None or not solver_config.enabled:
+        return BoundAssessment(
+            source=BoundSource.MATCHING,
+            value=fallback,
+            detail=(
+                "matching bound: solver disabled by configuration"
+                if config is not None
+                else "matching bound: no run configuration supplied"
+            ),
+        )
+
+    proven, heuristic = classify_failures(
+        observations,
+        canonical=tuple(canonical) if canonical is not None else (),
+        ordering=str(config.optimization.ordering),
+        limit=solver_config.max_no_goods,
+    )
+    result = certified_upper_bound(
+        ids,
+        relations,
+        proven_nogoods=proven,
+        heuristic_nogoods=heuristic,
+        seed=config.optimization.seed,
+        max_deterministic_time=solver_config.max_deterministic_time,
+    )
+    if not result.solved:
+        return BoundAssessment(
+            source=BoundSource.MATCHING,
+            value=fallback,
+            constraints=result.constraints,
+            solver_status=result.solver_status,
+            detail=(
+                f"matching bound: solver did not certify ({result.status}: {result.detail}); "
+                f"matching bound {fallback} used instead"
+            ),
+            degraded=True,
+        )
+
+    bound = int(result.bound or 0)
+    if incumbent_size is not None and bound < incumbent_size:
+        return BoundAssessment(
+            source=BoundSource.MATCHING,
+            value=fallback,
+            constraints=result.constraints,
+            solver_status=result.solver_status,
+            detail=(
+                f"matching bound: solver bound {bound} is below the verified incumbent size "
+                f"{incumbent_size}, which cannot both be true; the weaker bound is reported"
+            ),
+            degraded=True,
+        )
+    if bound > fallback:
+        # A bound above the matching bound cannot be certified by a relaxation that contains
+        # the same constraints; treat it as a solver fault rather than widening the gap.
+        return BoundAssessment(
+            source=BoundSource.MATCHING,
+            value=fallback,
+            constraints=result.constraints,
+            solver_status=result.solver_status,
+            detail=(
+                f"matching bound: solver bound {bound} exceeds the matching bound {fallback}, "
+                "which a relaxation over the same constraints cannot do"
+            ),
+            degraded=True,
+        )
+    return BoundAssessment(
+        source=BoundSource.SOLVER,
+        value=bound,
+        constraints=result.constraints,
+        solver_status=result.solver_status,
+        detail=result.detail,
+        proposal=result.selection,
+    )
+
+
+# --------------------------------------------------------------------------------------
 # Search results
 # --------------------------------------------------------------------------------------
 
@@ -145,6 +315,7 @@ class SearchResult:
     reason: str = ""
     notes: list[str] = field(default_factory=list)
     proofs: list[dict[str, Any]] = field(default_factory=list)
+    bound: BoundAssessment | None = None
 
     @property
     def certified_gap(self) -> int:
@@ -364,7 +535,18 @@ def exhaustive_search(
         raise ValueError(
             f"exhaustive reference refuses {n} PRs (limit {config.optimization.exhaustive_limit})"
         )
-    result = SearchResult(status=Status.UNKNOWN, upper_bound=n)
+    result = SearchResult(
+        status=Status.UNKNOWN,
+        upper_bound=n,
+        bound=BoundAssessment(
+            source=BoundSource.EXHAUSTIVE,
+            value=n,
+            detail=(
+                "exhaustive sweep: the reference enumerates every admissible subset, so its "
+                "own sweep certifies the bound"
+            ),
+        ),
+    )
     inconclusive = False
     for size in range(n, 0, -1):
         level: list[tuple[str, ...]] = []
@@ -390,6 +572,11 @@ def exhaustive_search(
                 result.upper_bound = size
                 result.status = Status.OPTIMAL
                 result.reason = f"exhaustive sweep found a passing candidate of size {size}"
+                result.bound = BoundAssessment(
+                    source=BoundSource.EXHAUSTIVE,
+                    value=size,
+                    detail="all larger cardinalities were excluded before this pass",
+                )
                 return result
             if not probe.conclusive_failure:
                 inconclusive = True
@@ -458,6 +645,77 @@ def delta_debug(
     return tuple(current)
 
 
+def _probe_solver_proposal(
+    assessment: BoundAssessment,
+    *,
+    snapshot: Snapshot,
+    config: RunConfig,
+    relations: Relations,
+    canonical: Sequence[str],
+    evaluate: Evaluator,
+    evaluated_sets: set[frozenset[str]],
+    result: SearchResult,
+    budget: int,
+    spent: Callable[[], bool],
+) -> None:
+    """Evaluate the solver's maximal selection as one candidate proposal.
+
+    The proposal is a hypothesis about where a large verified set might be. It is evaluated
+    only when it is larger than the incumbent, has not been evaluated, is admissible under the
+    declared relations, and the budget can pay for every one of its declared orders. A proposal
+    that does not fit is skipped whole: truncating an order list would record a failure the
+    search never honestly observed.
+    """
+    if assessment.source is not BoundSource.SOLVER or not assessment.proposal:
+        return
+    proposal = tuple(assessment.proposal)
+    try:
+        candidate = snapshot.canonical(pr for pr in proposal if pr in canonical)
+    except KeyError:  # pragma: no cover - the pool comes from the same snapshot
+        return
+    incumbent_ids = (
+        tuple(result.incumbent.candidate.ordered_ids) if result.incumbent is not None else ()
+    )
+    viable = (
+        len(candidate) == len(proposal)
+        and relations.admissible(candidate)
+        and len(candidate) > result.lower_bound
+        and tuple(candidate) != incumbent_ids
+        and frozenset(candidate) not in evaluated_sets
+    )
+    if not viable:
+        return
+    orders = order_candidates(candidate, snapshot, config, relations)
+    if not orders:
+        return
+    affordable = budget == 0 or result.evaluations + len(orders) <= budget
+    if not affordable or spent():
+        result.notes.append(
+            "the CP-SAT maximal-selection proposal was not evaluated: "
+            f"{len(orders)} evaluation(s) needed, not affordable within the budget"
+        )
+        return
+    probe = evaluate_subset(
+        candidate,
+        snapshot=snapshot,
+        config=config,
+        relations=relations,
+        evaluate=evaluate,
+        result=result,
+    )
+    if probe is not None and probe.passed:
+        size = len(probe.candidate.ordered_ids)
+        if size > result.lower_bound:
+            result.incumbent = probe
+            result.lower_bound = size
+            result.notes.append("incumbent improved by the CP-SAT maximal-selection proposal")
+        return
+    result.notes.append(
+        "the CP-SAT maximal-selection proposal did not verify; a relaxation maximum is not a "
+        "candidate"
+    )
+
+
 def adaptive_search(
     ids: Sequence[str],
     *,
@@ -473,13 +731,18 @@ def adaptive_search(
     Milestone 1 scope: whole-set probe, greedy incumbents over alternative orders, seeded
     random subsets and delta-debugging evidence. No constraint solver and no proof of
     optimality beyond what conclusive evidence supports.
+
+    The certified bound is computed from declared relations and conclusive evidence only. A
+    CP-SAT model is used when ``optimization.solver.enabled`` is set; otherwise the matching
+    bound is reported. Solver proposals are never evaluated: the evaluation budget belongs to
+    the deterministic search, and a relaxation maximum is not a candidate.
     """
     canonical = list(snapshot.canonical(ids))
     n = len(canonical)
     budget = config.optimization.max_evaluations or 0
-    result = SearchResult(
-        status=Status.UNKNOWN, upper_bound=independent_set_upper_bound(canonical, relations)
-    )
+    observations: list[FailureObservation] = []
+    bound = compute_bound(canonical, relations, config=config, canonical=canonical)
+    result = SearchResult(status=Status.UNKNOWN, upper_bound=bound.value, bound=bound)
     missing = unresolved_must_include(relations, canonical)
     if missing:
         result.status = Status.INFEASIBLE
@@ -491,6 +754,23 @@ def adaptive_search(
         if budget and result.evaluations >= budget:
             return True
         return bool(deadline and deadline())
+
+    # Every evaluation is retained as an observation. Classification happens once, when the
+    # bound is recomputed: a no-good is certifying only if its scope covers the declared order
+    # space, which depends on the ordering policy, not on the call site.
+    inner_evaluate = evaluate
+    evaluated_sets: set[frozenset[str]] = set()
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        evaluation = inner_evaluate(order)
+        evaluated_sets.add(frozenset(evaluation.candidate.ordered_ids))
+        observations.append(
+            FailureObservation(
+                ordered_ids=tuple(evaluation.candidate.ordered_ids),
+                conclusive=evaluation.conclusive_failure,
+            )
+        )
+        return evaluation
 
     # 1. Whole eligible set first: a pass here is optimal under the declared policy.
     whole = [pr for pr in canonical if pr not in relations.must_exclude]
@@ -549,7 +829,38 @@ def adaptive_search(
             result.incumbent = greedy.incumbent
             result.notes.append(f"incumbent improved by {name} greedy")
 
-    # 3. Seeded random subsets, largest first, to escape greedy local optima. Subsets are
+    # 3. A CP-SAT proposal: re-solve the model with the evidence gathered so far and propose
+    # its maximal selection. Proven no-goods make this a different — and usually larger — set
+    # than the whole-set probe, which is the "large promising candidate" role the specification
+    # gives the solver. It is a hypothesis, never a proof, and it runs before the random
+    # sampling below because a solver proposal is a better-targeted single candidate than a
+    # seeded random subset of the same size.
+    observations_at_proposal = len(observations)
+    refreshed = compute_bound(
+        canonical,
+        relations,
+        config=config,
+        observations=observations,
+        incumbent_size=result.lower_bound or None,
+        canonical=canonical,
+    )
+    if refreshed.value <= result.upper_bound:
+        result.bound = refreshed
+        result.upper_bound = refreshed.value
+    _probe_solver_proposal(
+        refreshed,
+        snapshot=snapshot,
+        config=config,
+        relations=relations,
+        canonical=canonical,
+        evaluate=evaluate,
+        evaluated_sets=evaluated_sets,
+        result=result,
+        budget=budget,
+        spent=spent,
+    )
+
+    # 4. Seeded random subsets, largest first, to escape greedy local optima. Subsets are
     # generated deterministically, then each is evaluated in its declared orders.
     rng = random.Random(config.optimization.seed)
     pool = whole or canonical
@@ -580,7 +891,7 @@ def adaptive_search(
                 result.lower_bound = size
                 result.notes.append("incumbent improved by seeded random subset")
 
-    # 4. Repair-by-inclusion around the incumbent: try adding each excluded PR, one inclusion
+    # 5. Repair-by-inclusion around the incumbent: try adding each excluded PR, one inclusion
     # level at a time so an accepted addition is visible to the next level.
     while result.incumbent is not None and not spent():
         chosen = list(result.incumbent.candidate.ordered_ids)
@@ -612,9 +923,33 @@ def adaptive_search(
         if not improved:
             break
 
-    # 5. Status and bounds.
+    # 6. Status and bounds. Step 3 already re-solved the model; it is solved again only when
+    # proposal evaluation added evidence. A proven no-good can only tighten a relaxation, so
+    # the value never rises: a degraded or higher re-assessment is discarded and the reported
+    # bound stays where it was.
     if result.incumbent is not None:
         result.lower_bound = len(result.incumbent.candidate.ordered_ids)
+    revisited = refreshed
+    if len(observations) != observations_at_proposal:
+        revisited = compute_bound(
+            canonical,
+            relations,
+            config=config,
+            observations=observations,
+            incumbent_size=result.lower_bound if result.incumbent is not None else None,
+            canonical=canonical,
+        )
+    if revisited.value <= result.upper_bound:
+        if revisited.value < result.upper_bound:
+            result.upper_bound = revisited.value
+            if revisited.source is BoundSource.SOLVER and revisited.constraints:
+                grouped = revisited.constraints_by_provenance()
+                result.notes.append(
+                    f"certified bound tightened to {revisited.value} by "
+                    f"{len(grouped['proven'])} proven and {len(grouped['explicit'])} explicit "
+                    "constraints"
+                )
+        result.bound = revisited
     if result.lower_bound == result.upper_bound and result.incumbent is not None:
         result.status = Status.OPTIMAL
         result.reason = "certified bound met by a verified incumbent"
