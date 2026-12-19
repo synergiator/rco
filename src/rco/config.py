@@ -44,6 +44,38 @@ class Backend(StrEnum):
     CONTAINER = "container"
 
 
+class BoundSource(StrEnum):
+    """Which algorithm produced the certified upper bound."""
+
+    SOLVER = "solver"
+    MATCHING = "matching"
+    EXHAUSTIVE = "exhaustive"
+
+
+class SolverConfig(BaseModel):
+    """CP-SAT bound settings.
+
+    ``enabled`` defaults to ``true``: the model is a relaxation, so its maximum can only be an
+    upper bound, and only ``explicit``/``proven`` constraints ever enter it. The soundness risk
+    of a solver bound is removed by the provenance rules, not by an off switch, so the default
+    is the stronger bound. Every reason not to use it (import failure, unsolved model,
+    inconsistent value) degrades to the matching bound and is reported in ``search.bound``.
+
+    ``max_deterministic_time`` bounds the CP-SAT search in deterministic time units. A model not
+    solved to optimality cannot certify anything, so it falls back rather than reporting a
+    possibly non-optimal value as a bound. The CP-SAT search seed is ``optimization.seed``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    max_deterministic_time: float = Field(default=30.0, gt=0)
+    #: Cap on proven no-goods added to the model. Dropping a proven no-good only relaxes the
+    #: model further, so the bound stays sound while the build time stays predictable.
+    max_no_goods: int = Field(default=2000, ge=0)
+
+
+
 class RepositoryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -99,6 +131,7 @@ class OptimizationConfig(BaseModel):
     seed: int = 20260101
     #: Optional static relations (from a benchmark oracle, a manifest, or human knowledge).
     relations: list[dict[str, Any]] = Field(default_factory=list)
+    solver: SolverConfig = Field(default_factory=lambda: SolverConfig())
 
 
 class ResourceConfig(BaseModel):

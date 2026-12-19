@@ -352,6 +352,7 @@ def build_report(
             "notes": notes,
             "proofs": result.proofs,
             "budget_exhausted": result.exhausted,
+            "bound": _bound_block(result, relations),
         },
         "accounting": {
             "candidate_evaluations": evaluator_stats.evaluations,
@@ -388,6 +389,43 @@ def build_report(
     return report
 
 
+def _bound_block(result: SearchResult, relations: Relations) -> dict[str, Any]:
+    """Report how the certified upper bound was produced, additively.
+
+    Keys are stable: an older consumer reads ``upper_bound`` as before, and the provenance
+    lives under ``search.bound``. When the search did not record a bound (for example a run
+    that stopped before the search), the block says so rather than inventing a source.
+    """
+    assessment = result.bound
+    if assessment is None:
+        return {
+            "source": None,
+            "value": result.upper_bound,
+            "relaxed": True,
+            "degraded": False,
+            "solver_status": "",
+            "detail": "no bound assessment was recorded by this search",
+            "constraints": [],
+            "constraints_by_provenance": {"explicit": [], "proven": [], "heuristic": []},
+            "certified_constraint_count": 0,
+            "heuristic_constraint_count": 0,
+            "declared_relations": _declared_relations(relations),
+        }
+    payload = assessment.to_dict(relations=relations)
+    payload["value"] = result.upper_bound
+    return payload
+
+
+def _declared_relations(relations: Relations) -> dict[str, Any]:
+    return {
+        "must_include": sorted(relations.must_include),
+        "must_exclude": sorted(relations.must_exclude),
+        "incompatible": [list(pair) for pair in relations.incompatible],
+        "dependencies": [list(pair) for pair in relations.dependencies],
+        "groups": [list(group) for group in relations.groups],
+    }
+
+
 def _exclusion_reason(pr_id: str, selected: set[str], relations: Relations) -> str:
     if pr_id in selected:
         return "selected"
@@ -406,6 +444,22 @@ def _exclusion_reason(pr_id: str, selected: set[str], relations: Relations) -> s
 # --------------------------------------------------------------------------------------
 # Markdown rendering
 # --------------------------------------------------------------------------------------
+
+
+def _bound_source_line(search_block: dict[str, Any]) -> str:
+    """One-line provenance for the bound row, tolerant of reports without a bound block."""
+    block = search_block.get("bound") or {}
+    source = block.get("source")
+    if not source:
+        return "source not recorded"
+    parts = [f"source: {source}"]
+    if block.get("degraded"):
+        parts.append("degraded to matching")
+    counts = block.get("certified_constraint_count")
+    if counts is not None:
+        heuristic = block.get("heuristic_constraint_count") or 0
+        parts.append(f"{counts} certified, {heuristic} heuristic constraint(s)")
+    return ", ".join(parts)
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -428,7 +482,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| selected | {report['selected_count']} of "
         f"{report['snapshot']['eligible_prs']} eligible |",
         f"| lower bound | {search_block['lower_bound']} |",
-        f"| upper bound | {search_block['upper_bound']} |",
+        f"| upper bound | {search_block['upper_bound']} "
+        f"({_bound_source_line(search_block)}) |",
         f"| certified gap | {search_block['certified_absolute_gap']}"
         f" ({search_block['certified_relative_gap_percent']} %) |",
         f"| base verification | {report['base_verification']['outcome']} |",
@@ -438,6 +493,38 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         f"Reason: {search_block['reason'] or '—'}",
         "",
+    ]
+    bound_block = search_block.get("bound") or {}
+    if bound_block.get("source"):
+        lines += [
+            "## Certified bound",
+            "",
+            f"- source: `{bound_block['source']}` "
+            f"(solver status `{bound_block.get('solver_status') or '—'}`)",
+            f"- relaxed: {bound_block.get('relaxed')} — an upper bound over a relaxation, "
+            "never a feasible selection",
+            f"- constraints in the certified model: "
+            f"{bound_block.get('certified_constraint_count', 0)}",
+            f"- heuristic constraints kept out of the model: "
+            f"{bound_block.get('heuristic_constraint_count', 0)}",
+            f"- detail: {bound_block.get('detail') or '—'}",
+            "",
+        ]
+        entries = [
+            constraint
+            for constraint in bound_block.get("constraints", ())
+            if constraint.get("applied")
+        ]
+        if entries:
+            lines.append("| constraint | PRs | provenance |")
+            lines.append("| --- | --- | --- |")
+            for constraint in entries:
+                lines.append(
+                    f"| {constraint['kind']} | {', '.join(constraint['prs'])} | "
+                    f"{constraint['provenance']} |"
+                )
+            lines.append("")
+    lines += [
         "## Selected",
         "",
     ]

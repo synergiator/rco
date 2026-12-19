@@ -10,6 +10,7 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
+  "ortools>=9.15,<10",
   "pydantic>=2.9",
   "PyYAML>=6.0",
 ]
@@ -19,7 +20,6 @@ rco = "rco.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.9"]
-# Planned for milestone 2: ortools (CP-SAT constraint model).
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rco"]
