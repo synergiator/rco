@@ -425,7 +425,7 @@ class GitHubProvider:
         )
         if api_prs is None:
             notes.append(
-                f"total_open_prs counts every advertised {PULL_NAMESPACE} head "
+                f"total_open_prs counts every advertised refs/pull/<n>/head "
                 f"({len(refs)}); without a token merged and closed PRs cannot be told apart "
                 "from open ones"
             )
