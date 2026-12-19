@@ -65,7 +65,7 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **244 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
+Test suite: **252 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
 real-Git integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container
 backend (`test_container.py`, skipped without an engine), property tests against the exhaustive
 reference (`test_properties.py`), the provider seam (`test_providers.py`), the CP-SAT bound
@@ -74,7 +74,7 @@ live-network test, which is opt-in via `RCO_NETWORK=1`.
 
 ```
 $ uv run pytest -q
-244 passed, 1 skipped in 124.31s
+252 passed, 1 skipped in 124.00s
 
 $ uv run ruff check .
 All checks passed!
@@ -112,7 +112,17 @@ Those two rows also exercise the gap classification `docs/06-runtime-state.md` r
 
 A bound of `K` is sound — `docs/06` allows it — but no constraint produced it, so its gap is
 labelled an estimate and `report.md` says "remaining room, not a proof" in the row itself. The
-informed rows carry only the certified gap. This is asserted in
+informed rows carry only the certified gap.
+
+The soundness guard is tested in both directions. A randomised family test feeds every conclusive
+canonical failure in as evidence, so the bound actually tightens rather than staying at `K` and
+passing vacuously; an earlier version of that test used no evidence at all and could not have
+failed. A companion test routes the *unsound* evidence — the optimum itself, reported as a
+conclusive failure — through `classify_failures` under permutation ordering and asserts it is
+downgraded to heuristic with the bound left at `K`. A mutation check confirmed the guard is
+load-bearing: certifying that same evidence directly breaks 2 of 8 randomised families by pushing
+the bound below the optimum.
+ This is asserted in
 `tests/test_solver.py::test_report_separates_certified_from_estimated_gaps` and its two
 companions, one of which caught this distinction being drawn from the bound's *source* instead
 of from whether any constraint informed it: a permutation-mode solver bound with zero constraints

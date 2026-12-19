@@ -233,7 +233,14 @@ def test_search_bound_never_below_exhaustive_optimum(
 
 @pytest.mark.parametrize("seed", range(8))
 def test_solver_bound_sound_on_synthetic_families(seed: int):
-    """Random non-monotone families: the bound must still cover the exhaustive optimum."""
+    """Random non-monotone families, with the failures fed in as evidence.
+
+    A cold solve with no observations can only return K, so it would pass this test without
+    exercising anything. The interesting case is the tightening path: every conclusively failing
+    canonical subset becomes a proven no-good, and the bound must still cover the optimum that
+    the independent exhaustive reference finds. A no-good that wrongly excluded the optimum
+    would show up here as a bound below it.
+    """
     import random
 
     rng = random.Random(seed)
@@ -245,6 +252,57 @@ def test_solver_bound_sound_on_synthetic_families(seed: int):
             if rng.random() < 0.4:
                 feasible.add(frozenset(subset))
     config = solver_config()
+    oracle = FamilyOracle(feasible)
+    exact = exhaustive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        evaluate=oracle,
+        relations=Relations(),
+    )
+
+    # Every subset the oracle conclusively fails is evidence the search could have gathered.
+    observations = []
+    for size in range(1, len(ids) + 1):
+        for subset in itertools.combinations(snapshot.canonical_ids, size):
+            if frozenset(subset) in feasible:
+                continue
+            observations.append(
+                FailureObservation(ordered_ids=tuple(subset), conclusive=True)
+            )
+    bound = compute_bound(
+        snapshot.canonical_ids,
+        Relations(),
+        config=config,
+        observations=observations,
+        incumbent_size=exact.lower_bound,
+        canonical=snapshot.canonical_ids,
+    )
+    assert bound.value >= exact.lower_bound
+    # The evidence must actually tighten the bound, or this proves nothing about tightening.
+    assert bound.value < len(ids) or exact.lower_bound == len(ids)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_permutation_evidence_cannot_drive_the_bound_below_the_optimum(seed: int):
+    """The provenance guard is load-bearing, and this fails if it is removed.
+
+    Certified directly, a wrong-order failure of the optimum would lower the bound below the
+    optimum and hide a feasible release candidate: measured on these families, doing so breaks
+    seeds 4 and 7. Routed through ``classify_failures`` under permutation ordering, the same
+    observation is downgraded to heuristic and the bound stays at K.
+    """
+    import random
+
+    rng = random.Random(seed)
+    ids = [str(index) for index in range(1, 5)]
+    snapshot = make_snapshot(ids)
+    feasible = set()
+    for size in range(1, len(ids) + 1):
+        for subset in itertools.combinations(ids, size):
+            if rng.random() < 0.4:
+                feasible.add(frozenset(subset))
+    config = solver_config("permutation")
     exact = exhaustive_search(
         snapshot.canonical_ids,
         snapshot=snapshot,
@@ -252,10 +310,22 @@ def test_solver_bound_sound_on_synthetic_families(seed: int):
         evaluate=FamilyOracle(feasible),
         relations=Relations(),
     )
+    assert exact.status is Status.OPTIMAL
+    optimum = exact.selected
+
+    # The unsound evidence: the optimum itself, reported as a conclusive failure.
+    observation = [FailureObservation(ordered_ids=tuple(optimum), conclusive=True)]
     bound = compute_bound(
-        snapshot.canonical_ids, Relations(), config=config, canonical=snapshot.canonical_ids
+        snapshot.canonical_ids,
+        Relations(),
+        config=config,
+        observations=observation,
+        incumbent_size=exact.lower_bound,
+        canonical=snapshot.canonical_ids,
     )
-    assert bound.value >= exact.lower_bound
+    assert bound.value >= len(optimum)
+    assert bound.certified_constraint_count == 0
+    assert bound.heuristic_constraint_count == 1
 
 
 def test_complete_canonical_evidence_tightens_the_bound_to_the_optimum():
