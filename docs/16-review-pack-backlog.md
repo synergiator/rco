@@ -1,0 +1,186 @@
+# Corrective backlog from the 2026-12-20 external review pack
+
+## What this document is
+
+On 2026-12-20 an external review produced 23 corrective issues (`RCO-01` … `RCO-23`) against this
+repository at tree `4a3fe869`, plus an executable regression suite of 166 cases. This document
+records what parts of that pack were **verified by execution** rather than accepted as prose, how
+the existing milestone plan (`docs/08-roadmap.md`) was adjusted in response, and how the work is
+sequenced.
+
+The pack itself is not vendored here. Its layout:
+
+| Path | Contents |
+| --- | --- |
+| `README.md` | how to run the pack, and which claims were *not* validated in its creation environment |
+| `COVERAGE.md` | per-issue assertion inventory and outstanding work, plus one separately discovered defect |
+| `RCO-00-tracking-issue.md` | priorities, dependency DAG, topological waves, global acceptance gates |
+| `rco-review-issues.zip` | the 23 issue definitions |
+| `rco-regression-pack.zip` | `tests/review_regression/` (166 cases) and `future_contracts/` (benchmark contracts) |
+
+## What was verified, and how
+
+The pack is a **static review**. Its own README states that the main RCO suite could not be
+collected in its creation environment (no network, no `rco` package, no OR-Tools), so it makes no
+claim that any case passed or failed against this implementation. Every claim below was therefore
+re-checked here before any of it was turned into planned work.
+
+### The pack runs, and splits into red and green
+
+```
+uv run pytest -q <pack>/tests/review_regression --ignore=<pack>/tests/review_regression/future_contracts
+83 failed, 66 passed
+```
+
+166 cases collect. A first check confirmed the red cases fail for their **stated invariant** rather
+than on import: `test_rco_01_exact.py` fails at `assert result.upper_bound >= 5` with
+`result.upper_bound == 4` and `status=OPTIMAL`, which is the defect the issue describes.
+
+Failing cases per issue (only non-zero entries):
+
+| Issue | Failing | Issue | Failing |
+| --- | --- | --- | --- |
+| RCO-01 | 4 | RCO-11 | 3 |
+| RCO-02 | 8 | RCO-12 | 19 |
+| RCO-03 | 2 | RCO-13 | 3 |
+| RCO-04 | 10 | RCO-14 | 1 |
+| RCO-05 | 2 | RCO-15 | 2 |
+| RCO-06 | 5 | RCO-16 | 2 |
+| RCO-07 | 2 | RCO-17 | 1 |
+| RCO-08 | 7 | RCO-18 | 2 |
+| RCO-09 | 3 | RCO-19 | 1 |
+| RCO-10 | 6 | | |
+
+### Two P0 proof-soundness defects, reproduced directly
+
+Both break the guarantee RCO rests on: that a certified bound contains the true optimum.
+
+**RCO-01 — `exhaustive_search` certifies OPTIMAL across an unresolved larger order.**
+Five PRs, only the size-5 order returns `TIMEOUT`, one size-4 order passes:
+
+```
+status: OPTIMAL   lower_bound: 4   upper_bound: 4
+```
+
+An order that was never resolved admits a feasible set of size 5, so the true optimum is at least 5
+and `upper_bound=4` is below it. The implementation tracks a single `inconclusive` flag and returns
+on the first smaller pass.
+
+**RCO-19 (COVERAGE finding) — `independent_set_upper_bound` double-counts a blocked vertex.**
+Eligible `{1,2,3}`, exclude `3`, `1` depends on `3`, `1` incompatible with `2`:
+
+```
+independent_set_upper_bound = 0
+```
+
+Selecting `{2}` is legal, so the true optimum is 1. The function subtracts a blocked dependent (`1`)
+and then also subtracts a matching edge containing that same vertex (`1–2`), counting one vertex
+twice. The bound is below the true optimum.
+
+### Confirmed by reading the code, not yet reproduced
+
+These were checked against the current source and are consistent with the pack, but were not driven
+to a failing execution. They are planned work, not established defects:
+
+- `verification._base_env` returns `{**os.environ}`, so candidate code runs with the full host
+  environment (RCO-08).
+- `verify_base` calls `verifier.verify` once and ignores `verification.attempts` (RCO-06).
+- `_fresh_verification` re-integrates from base but verifies only the final state, never
+  incremental prefixes (RCO-05).
+- `_evaluate_attempt` returns the *prefix* as `Evaluation.candidate` on prefix failure while the
+  cache key was built from the full requested order (RCO-03).
+- Any non-zero `git merge` becomes `MERGE_CONFLICT` with no inspection of why (RCO-04).
+- `_baseline_orders`' `low-overlap` sorts by `len(changed_files)`, which measures diff size rather
+  than overlap (RCO-19).
+- `build_report` falls back to `base_evaluation.outcome` for `verification_result`, so a passing
+  base with no RC reports `PASS`; `export_ref` names refs `verified/<base8>-<n>prs`, so two
+  different candidates of equal size overwrite each other (RCO-11).
+- `VerificationConfig.has_gates` is true for setup alone, so provisioning counts as an acceptance
+  gate (RCO-10).
+- `greedy_prefix_search` takes no budget parameter: budget 12 spends 14 on the interactions fixture
+  (RCO-12). This one *was* measured, during the resume work, and is recorded as limitation 12 in
+  [`10-implementation-status.md`](10-implementation-status.md).
+
+## Milestone adjustments
+
+The existing plan listed features and no correctness work. The pack shows the correctness work must
+come first, and it changes what "done" means for M2, M3 and M4.
+
+### M2 — correctness before features
+
+Proof soundness and evidence identity lead. `RCO-01`, `RCO-02`, `RCO-03`, `RCO-04` and `RCO-12` land
+before any new search variant. M2's previously open items now have named blockers instead of being
+open-ended:
+
+| M2 item (was open) | Now |
+| --- | --- |
+| beam and local-search variants | `RCO-18`, blocked by `RCO-12`, `RCO-14`, `RCO-19` |
+| higher-order prohibitions, scalable order generation | `RCO-17`, blocked by `RCO-03`, `RCO-12`, `RCO-19` |
+| duplicate/supersession relation kinds | `RCO-19` (interaction graph) then `RCO-17` |
+| environment-sensitive cache invalidation tests | `RCO-02` |
+| deterministic parallel scheduler | `RCO-15` |
+| (not previously listed) hard budget ceiling | `RCO-12` |
+
+The two M2 halves already shipped — CP-SAT bounds and checkpointed resume — remain valid. The pack's
+tests for them are red where each still falls short, which is now the acceptance evidence rather than
+a gap in the plan.
+
+### M3 — the harness must be independent before any adapter
+
+`RCO-20` (an offline deterministic synthetic harness carrying its own ground truth, never the search
+under test) is a mandatory prerequisite; `RCO-21`, `RCO-22` and `RCO-23` are adapters behind it. The
+pack supplies benchmark *contracts* only (`future_contracts/`, 17 cases) because the seam
+`rco.benchmarks.api.run_manifest(manifest, output_dir=...)` does not exist in this repository.
+
+Definition of done amended: an adapter whose upstream artifact, licence or protocol cannot be
+verified reports an explicit blocked status with a reproducible next step. It may not substitute a
+local approximation and call the benchmark complete, and it may not report an invented metric.
+
+### M4 — hardening and honest reports before the public demo
+
+The bounded public-OSS demonstration (`RCO-23`) now depends on `RCO-08` and `RCO-11`. Running a public
+repository's pull-request code on the host under the current local backend is precisely the hazard
+`RCO-08` names, and a base `PASS` must not be reported as an RC verification, which is `RCO-11`.
+
+Not covered by the pack and still open from the original M4 list: configuration discovery, and
+offline snapshot export/import as a command.
+
+## Sequencing
+
+The dependency DAG is the pack's, reproduced in the beads workspace (47 blocking edges; the anchor
+epic is a parent rather than a prerequisite, so it does not block wave 1). Topological waves:
+
+1. `RCO-01`, `RCO-02`, `RCO-03`, `RCO-04`, `RCO-10`, `RCO-12`, `RCO-19`
+2. `RCO-05`, `RCO-08`, `RCO-13`, `RCO-14`, `RCO-17`, `RCO-20`
+3. `RCO-06`, `RCO-07`, `RCO-09`, `RCO-18`, `RCO-21`, `RCO-22`
+4. `RCO-11`, `RCO-15`
+5. `RCO-16`, `RCO-23`
+
+Wave 1 is unblocked and available: seven P0/P1 issues covering proof soundness, evidence identity,
+strict budgets and the overlap heuristic. Wave 2 opens as its prerequisites close.
+
+## Working rules for this backlog
+
+Derived from the pack's global acceptance gates and this repository's `AGENTS.md`, and binding on
+every issue:
+
+- Reproduce the issue's invariant as a red test **before** the fix, and keep it green afterwards.
+  Do not weaken existing assertions, retune fixtures to hide failures, or use broad `xfail`.
+- Stage only the target issue's module plus `support.py`, `git_fixture.py`, `conftest.py` and
+  `__init__.py`. The pack is deliberately red; adding all modules to mandatory CI before their
+  issues are implemented would make CI meaningless.
+- Inconclusive outcomes (`TIMEOUT`, `INFRASTRUCTURE_FAILURE`, `FLAKY`, `UNRESOLVED`) never justify a
+  certified no-good, and a failed subset never excludes its supersets.
+- The pack's oracle in `support.py` enumerates passing orders independently of the production
+  optimizer. Use it as truth where it applies; a passing base is not a candidate.
+- The Git fixtures use real temporary repositories and fake sentinel credentials. Never run
+  untrusted benchmark assets or real code in a credential-bearing environment.
+- Each issue closes with its targeted tests, then `uv run ruff check .`, `uv run pytest -q` and
+  `uv run python examples/demo.py`, quoting actual output.
+- P0 proof, evidence and security changes want an independent review before merge.
+
+## Ordering constraint this backlog imposes on the pack's own tests
+
+The pack cannot be copied wholesale into `tests/` on the strength of its green subset: 83 of its 166
+cases are red by design. Bringing them in means one module at a time, alongside the issue that turns
+it green.
