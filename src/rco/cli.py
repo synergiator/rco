@@ -80,7 +80,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     resume_parser = sub.add_parser(
-        "resume", help="continue a persisted run (cache reuse is automatic)"
+        "resume",
+        help="continue a budget-exhausted run from its checkpoint instead of restarting",
+        description=(
+            "Continue a search that stopped for lack of budget. Evaluations already recorded "
+            "are replayed from the checkpoint. --max-evaluations is the size of the whole "
+            "search, so resuming a run that used 12 with --max-evaluations 24 spends 12 more."
+        ),
     )
     _add_repo_args(resume_parser)
     resume_parser.add_argument("--mode", choices=["exact", "budgeted"], default=None)
@@ -175,6 +181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 workers_override=getattr(args, "workers", None),
                 max_evaluations_override=getattr(args, "max_evaluations", None),
                 no_cache=getattr(args, "no_cache", False),
+                resume=args.command == "resume",
             )
             if args.json:
                 print(json.dumps(report, indent=2, sort_keys=True, default=str))

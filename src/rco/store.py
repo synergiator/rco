@@ -44,7 +44,26 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 
 CREATE INDEX IF NOT EXISTS evaluations_snapshot ON evaluations(snapshot_digest);
+
+CREATE TABLE IF NOT EXISTS search_progress (
+    run_id          TEXT PRIMARY KEY,
+    snapshot_digest TEXT NOT NULL,
+    config_digest   TEXT NOT NULL,
+    phase           TEXT NOT NULL,
+    payload         TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
 """
+
+
+def run_key(snapshot_digest: str, config_digest: str) -> str:
+    """Identity of one run: the snapshot and the configuration, nothing else.
+
+    Progress belongs to this pair. A changed verification policy or ordering changes the
+    configuration digest, so progress recorded under one configuration is never resumed under
+    another — the two runs would be answering different questions.
+    """
+    return digest({"snapshot": snapshot_digest, "config": config_digest})
 
 
 def cache_key(
@@ -162,6 +181,41 @@ class Store:
                     json.dumps(payload, default=str),
                 ),
             )
+
+    # -- search progress --------------------------------------------------------------
+
+    def save_checkpoint(
+        self, run_id: str, snapshot_digest: str, config_digest: str, phase: str, payload: dict
+    ) -> None:
+        """Record where the search stopped, so a resume can continue instead of restarting."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO search_progress "
+                "(run_id, snapshot_digest, config_digest, phase, payload, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, datetime('now'))",
+                (
+                    run_id,
+                    snapshot_digest,
+                    config_digest,
+                    phase,
+                    json.dumps(payload, default=str),
+                ),
+            )
+
+    def load_checkpoint(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT phase, payload FROM search_progress WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if not row:
+            return None
+        payload = json.loads(row["payload"])
+        payload["phase"] = row["phase"]
+        return payload
+
+    def clear_checkpoint(self, run_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM search_progress WHERE run_id = ?", (run_id,))
 
     def close(self) -> None:
         with self._lock:

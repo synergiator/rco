@@ -25,6 +25,7 @@ from rco.models import (
 )
 from rco.optimization import (
     Relations,
+    SearchProgress,
     adaptive_search,
     delta_debug,
     exhaustive_search,
@@ -255,6 +256,32 @@ def test_budget_is_respected():
     )
     assert result.evaluations <= 6
     assert len(oracle.calls) <= 6
+
+
+def test_deadline_stop_does_not_mark_the_run_resumable():
+    """A wall-clock stop leaves no resume point; only budget exhaustion does.
+
+    ``exhausted`` is what the runner keys the checkpoint on. A deadline stop is not resumable by
+    design: extending a deadline would turn "how far does 30 s get" into a different question,
+    while extending an evaluation budget asks the same question with more room.
+    """
+    ids = ["1", "2", "3", "4", "5", "6"]
+    snapshot = snapshot_of(ids)
+    oracle = Oracle(feasible={frozenset({"1", "2"})})
+    progress = SearchProgress()
+
+    result = adaptive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=RunConfig.model_validate({"optimization": {"max_evaluations": 100}}),
+        evaluate=oracle,
+        relations=Relations(),
+        deadline=lambda: True,
+        progress=progress,
+    )
+
+    assert result.exhausted is False
+    assert progress.phase, "the checkpoint still records where the deadline stopped the run"
 
 
 def test_must_include_missing_is_infeasible():

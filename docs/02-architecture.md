@@ -14,7 +14,7 @@ The optimizer proposes ordered subsets; the integration and verification engines
 | `rco snapshot` | Pin base/head refs and export reusable manifest. |
 | `rco optimize` | Run exact or budgeted optimization over a snapshot. |
 | `rco verify` | Verify a specified candidate with declared policy. |
-| `rco resume` | Continue a persisted run. |
+| `rco resume` | Continue a budget-exhausted run from its checkpoint instead of restarting it. |
 | `rco benchmark` | Execute selected benchmark track, algorithms and budgets. |
 | `rco report` | Render persisted runs and benchmark results. |
 

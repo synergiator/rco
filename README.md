@@ -147,7 +147,7 @@ provider → immutable snapshot → optimizer → scheduler → isolated Git mer
 | `verification.py` | declared gates, local and container backends, outcome classification |
 | `optimization.py` | relations, bounds, greedy baselines, exhaustive reference, adaptive search |
 | `solver.py` | CP-SAT certified upper bound with constraint provenance ([model](docs/13-cp-sat-bounds.md)) |
-| `store.py` | SQLite evidence cache and run persistence with composite cache identity |
+| `store.py` | SQLite evidence cache, run persistence and search checkpoints with composite identity |
 | `runner.py` | orchestration, fresh re-verification, report building and rendering |
 | `cli.py` | `inspect`, `optimize`, `verify`, `resume`, `report` |
 
@@ -157,7 +157,8 @@ Further reading: [formal model](docs/01-formal-model.md),
 [runtime state](docs/06-runtime-state.md), [benchmarks](docs/07-benchmarks.md),
 [roadmap](docs/08-roadmap.md), [references](docs/09-references.md),
 [implementation status](docs/10-implementation-status.md), [provider seam](docs/12-provider-seam.md),
-[CP-SAT bounds](docs/13-cp-sat-bounds.md), [GitHub provider](docs/14-github-provider.md).
+[CP-SAT bounds](docs/13-cp-sat-bounds.md), [GitHub provider](docs/14-github-provider.md),
+[checkpointed resume](docs/15-checkpointed-resume.md).
 
 ## Safety
 

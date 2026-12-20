@@ -207,6 +207,21 @@ class RunConfig(BaseModel):
         payload = self.to_dict()
         return digest(payload)
 
+    def resume_digest(self) -> str:
+        """Digest over everything that decides *which* search this is, not how far it goes.
+
+        Identical to :meth:`config_digest` except that the evaluation budget and the wall-clock
+        deadline are excluded. Both bound how long a search runs, not what it is searching, and
+        a resume exists precisely to change them: "run 12, then continue to 24" must find the
+        checkpoint that "run 12" left behind.
+        """
+        payload = self.to_dict()
+        optimization = dict(payload.get("optimization") or {})
+        optimization.pop("max_evaluations", None)
+        optimization.pop("wall_clock_seconds", None)
+        payload["optimization"] = optimization
+        return digest(payload)
+
     def environment_digest(self) -> str:
         """Identity of the verification environment, separate from the search config."""
         verification = self.verification
