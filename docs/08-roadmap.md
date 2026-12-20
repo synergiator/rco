@@ -16,6 +16,13 @@ BulkPR-Bench pinned adapters for both tracks, official scoring integration, repr
 
 Paginated GitHub ingestion including fork refs, configuration discovery, immutable offline snapshots, local RC export, documentation and reproducible actual public OSS demo (bounded Apache CloudStack or manageable repository).
 
+## Corrective backlog (2026-12-20)
+
+An external review supplied 23 corrective issues against tree `4a3fe869`. Wave 1 is proof soundness,
+evidence identity, strict budgets and the overlap heuristic, and it lands before any further search
+feature. See [`16-review-pack-backlog.md`](16-review-pack-backlog.md) for what was verified by
+execution, the per-milestone adjustments above, and the sequencing.
+
 ## Definition of done
 
 - GitHub and local repo input produces a freshly verified RC without AI or upstream mutation.
