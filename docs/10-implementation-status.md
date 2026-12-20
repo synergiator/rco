@@ -206,19 +206,33 @@ contains a freshly verified candidate.
    at a time because each result can change the next proposal, so `workers` mainly helps exact
    mode and the fresh-verification step. The demo's permutation runs are the slowest for this
    reason. The deterministic-scheduler half of M2 is still open.
-10. **`resume` reuses evidence but does not restore optimizer state.** It is an alias for
-    `optimize` over the same output directory: completed evaluations and the snapshot are
-    reusable through the composite cache key, but the search restarts its proposal sequence.
-    Checkpointed optimizer state is M2.
+10. **`resume` continues a search; it does not restart one.** A budget-exhausted run persists
+    its search progress (evaluations spent, phase, bounds, and the observation list) and
+    `resume` replays the recorded observations instead of paying for them again. Progress is
+    identified by the snapshot and a *resume digest* that excludes the evaluation budget and the
+    wall-clock deadline — those bound how far a search goes, so a resume exists to change them.
+    See [`15-checkpointed-resume.md`](15-checkpointed-resume.md). Caveat: the budget is a target,
+    not a hard ceiling. A greedy step runs one whole order and cannot be interrupted, so a run
+    can overshoot its budget; a budget of 12 spends 14 on the interactions demo (see
+    limitation 12).
 11. **`snapshot` is not a separate command.** `inspect` and `optimize` both persist the immutable
     snapshot; `docs/02-architecture.md` lists `rco snapshot` as the target interface.
+12. **The evaluation budget is a target, not a hard ceiling.** `greedy_prefix_search` takes no
+    budget parameter: it walks one whole order, committing each accepted PR as it goes, so a run
+    that starts a greedy step with two units of budget left can spend six. The interactions demo
+    with `max_evaluations: 12` spends 14. Resume equivalence is unaffected — a resumed run walks
+    the same greedy step as the uninterrupted run it is compared against — but the arithmetic
+    "budget 12 then 24 spends 12 more" is approximate by the size of the overshoot, which is why
+    the report publishes replayed and executed counts rather than only the total.
 
 ## Next milestones
 
 - **M2 (in progress)** — CP-SAT constraint model with provenance and stronger certified bounds:
-  **done** ([`13-cp-sat-bounds.md`](13-cp-sat-bounds.md)). Still open: SQLite checkpoint/resume
-  of optimizer state, beam and local-search variants, higher-order prohibitions and
-  duplicate/supersession relations, environment-sensitive cache invalidation tests.
+  **done** ([`13-cp-sat-bounds.md`](13-cp-sat-bounds.md)). Checkpointed `resume` of optimizer
+  state: **done** ([`15-checkpointed-resume.md`](15-checkpointed-resume.md)). Still open: beam and
+  local-search variants, higher-order prohibitions and duplicate/supersession relations,
+  environment-sensitive cache invalidation tests, and a hard budget ceiling in
+  `greedy_prefix_search` (limitation 12).
 - **M3** — BulkPR-Bench track A/B adapters, official scoring, MCon4J and AST-Merging cases,
   baseline comparison reports.
 - **M4 (in progress)** — Paginated GitHub ingestion with fork refs: **done**

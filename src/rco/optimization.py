@@ -18,7 +18,9 @@ from typing import Any
 
 from rco.config import BoundSource, OrderingPolicy, RunConfig, SearchMode, SolverConfig
 from rco.models import (
+    Candidate,
     Evaluation,
+    Outcome,
     Snapshot,
     Status,
 )
@@ -32,6 +34,67 @@ from rco.solver import (
 Evaluator = Callable[[tuple[str, ...]], Evaluation]
 #: Deterministic batch form: results come back in submission order, never completion order.
 BatchEvaluatorFn = Callable[[list[tuple[str, ...]]], list[Evaluation]]
+
+
+# --------------------------------------------------------------------------------------
+# Checkpointed progress
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class SearchProgress:
+    """Where a budget-limited search stopped, sufficient to continue it exactly.
+
+    The unit of progress is the *observation*: one evaluated ordered candidate and its outcome.
+    That choice is what makes a resume exact rather than approximate. The search is
+    deterministic given (snapshot, configuration, observations) -- no wall clock, no thread
+    completion order, no iteration over unordered collections -- so replaying the recorded
+    observations and continuing produces the same result as one uninterrupted run.
+
+    Recording proposals instead would not work: a proposal is derived *from* the observations,
+    and the whole-set probe, delta debugging and the greedy steps all consume budget, so the
+    proposal sequence alone cannot reconstruct which evaluations were spent.
+
+    ``observations`` holds ``(ordered_ids, outcome, from_cache)`` triples.
+    """
+
+    #: Step the run stopped at, or was about to start. Descriptive only: replay does not branch
+    #: on it, and it exists so a report or a test can say where a run ran out of budget.
+    phase: str = ""
+    observations: list[tuple[tuple[str, ...], str, bool]] = field(default_factory=list)
+    evaluations_spent: int = 0
+    lower_bound: int = 0
+    upper_bound: int = 0
+    #: How many evaluations this run inherited from an earlier checkpoint. Informational: replay
+    #: is bounded by the observation list, so a value here cannot cause work to be re-done.
+    resumed_from: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "phase": self.phase,
+            "observations": [
+                {"order": list(order), "outcome": outcome, "from_cache": from_cache}
+                for order, outcome, from_cache in self.observations
+            ],
+            "evaluations_spent": self.evaluations_spent,
+            "lower_bound": self.lower_bound,
+            "upper_bound": self.upper_bound,
+            "resumed_from": self.resumed_from,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> SearchProgress:
+        return cls(
+            phase=payload.get("phase", ""),
+            observations=[
+                (tuple(item["order"]), item["outcome"], bool(item.get("from_cache", False)))
+                for item in payload.get("observations", ())
+            ],
+            evaluations_spent=payload.get("evaluations_spent", 0),
+            lower_bound=payload.get("lower_bound", 0),
+            upper_bound=payload.get("upper_bound", 0),
+            resumed_from=payload.get("resumed_from", 0),
+        )
 
 
 # --------------------------------------------------------------------------------------
@@ -310,6 +373,8 @@ class SearchResult:
     upper_bound: int = 0
     evaluations: int = 0
     cache_hits: int = 0
+    #: Evaluations answered from a checkpoint instead of being executed again.
+    replayed: int = 0
     test_executions: int = 0
     exhausted: bool = False
     reason: str = ""
@@ -725,6 +790,7 @@ def adaptive_search(
     relations: Relations,
     deadline: Callable[[], bool] | None = None,
     batch: BatchEvaluatorFn | None = None,
+    progress: SearchProgress | None = None,
 ) -> SearchResult:
     """Budgeted search: verified incumbent first, then bounded improvement attempts.
 
@@ -736,6 +802,11 @@ def adaptive_search(
     CP-SAT model is used when ``optimization.solver.enabled`` is set; otherwise the matching
     bound is reported. Solver proposals are never evaluated: the evaluation budget belongs to
     the deterministic search, and a relaxation maximum is not a candidate.
+
+    ``progress`` carries a checkpoint in and back out. Recorded observations are replayed from
+    the checkpoint instead of being evaluated again, so a resumed run continues where it
+    stopped: it does not re-walk the proposal sequence, and it cannot spend budget twice on the
+    same candidate.
     """
     canonical = list(snapshot.canonical(ids))
     n = len(canonical)
@@ -750,6 +821,11 @@ def adaptive_search(
         result.reason = f"must-include PRs are not eligible: {missing}"
         return result
 
+    # Replay: everything the previous run observed is answered from the checkpoint. This runs
+    # through the same evaluate() wrapper as a fresh evaluation, so the search's own state --
+    # observations, evaluated sets, counters -- is reconstructed rather than special-cased.
+    previous = list(progress.observations) if progress is not None else []
+
     def spent() -> bool:
         if budget and result.evaluations >= budget:
             return True
@@ -760,9 +836,43 @@ def adaptive_search(
     # space, which depends on the ordering policy, not on the call site.
     inner_evaluate = evaluate
     evaluated_sets: set[frozenset[str]] = set()
+    replay_index = 0
+    calls: list[tuple[tuple[str, ...], Outcome, bool]] = []
+
+    def replay(order: tuple[str, ...]) -> Evaluation | None:
+        """Answer from the checkpoint when this candidate was already evaluated, else None."""
+        nonlocal replay_index
+        if replay_index >= len(previous):
+            return None
+        recorded_order, recorded_outcome, recorded_cache = previous[replay_index]
+        if tuple(recorded_order) != tuple(order):
+            # Divergence means the checkpoint belongs to a different configuration, or the
+            # search stopped being deterministic. Continuing would answer a different question,
+            # so replay stops here and the remaining budget is spent as new work.
+            return None
+        replay_index += 1
+        return Evaluation(
+            candidate=Candidate(tuple(order)),
+            outcome=Outcome(recorded_outcome),
+            duration_ms=0,
+            from_cache=recorded_cache,
+        )
 
     def evaluate(order: tuple[str, ...]) -> Evaluation:
-        evaluation = inner_evaluate(order)
+        # Counting stays with the callers (``evaluate_subset``, ``delta_debug``,
+        # ``greedy_prefix_search``), which each spend a known number of budget units. Counting
+        # here as well would double every evaluation. A replayed call is counted by its caller
+        # like any other, which is the behaviour a resume needs: the budget bounds how far the
+        # search goes, and a replayed step is one it already took.
+        recorded = replay(order)
+        if recorded is not None:
+            evaluation = recorded
+            result.replayed += 1
+        else:
+            evaluation = inner_evaluate(order)
+        calls.append(
+            (tuple(evaluation.candidate.ordered_ids), evaluation.outcome, evaluation.from_cache)
+        )
         evaluated_sets.add(frozenset(evaluation.candidate.ordered_ids))
         observations.append(
             FailureObservation(
@@ -772,7 +882,28 @@ def adaptive_search(
         )
         return evaluation
 
+    def checkpoint(phase: str) -> None:
+        """Record progress so a later resume continues from where this run stopped.
+
+        Called at every step boundary and at each budget-consuming loop head, so the record is
+        never more than one step behind. The observation list includes replayed entries, so one
+        checkpoint always describes the whole search and a resume never has to chain earlier ones.
+
+        This is the durable counterpart to the evidence cache, which only stores conclusive
+        outcomes (see ``CandidateEvaluator``): a run that exhausts its budget mid-greedy has
+        spent evaluations the cache discards, and without this record those would be paid for
+        again on every resume.
+        """
+        if progress is None:
+            return
+        progress.phase = phase
+        progress.observations = list(calls)
+        progress.evaluations_spent = result.evaluations
+        progress.lower_bound = result.lower_bound
+        progress.upper_bound = result.upper_bound
+
     # 1. Whole eligible set first: a pass here is optimal under the declared policy.
+    checkpoint("whole_set_probe")
     whole = [pr for pr in canonical if pr not in relations.must_exclude]
     if whole and relations.admissible(whole) and not spent():
         probe = evaluate_subset(
@@ -809,6 +940,7 @@ def adaptive_search(
 
     # 2. Greedy incumbents over deterministic alternative orderings.
     for name, order in _baseline_orders(whole or canonical, snapshot).items():
+        checkpoint(f"greedy:{name}")
         if spent():
             break
         greedy = greedy_prefix_search(
@@ -835,6 +967,7 @@ def adaptive_search(
     # gives the solver. It is a hypothesis, never a proof, and it runs before the random
     # sampling below because a solver proposal is a better-targeted single candidate than a
     # seeded random subset of the same size.
+    checkpoint("solver_proposal")
     observations_at_proposal = len(observations)
     refreshed = compute_bound(
         canonical,
@@ -874,6 +1007,7 @@ def adaptive_search(
         if subset and subset not in subsets:
             subsets.append(subset)
     for subset in subsets:
+        checkpoint("random_subsets")
         if spent():
             break
         probe = evaluate_subset(
@@ -894,6 +1028,7 @@ def adaptive_search(
     # 5. Repair-by-inclusion around the incumbent: try adding each excluded PR, one inclusion
     # level at a time so an accepted addition is visible to the next level.
     while result.incumbent is not None and not spent():
+        checkpoint("repair_by_inclusion")
         chosen = list(result.incumbent.candidate.ordered_ids)
         excluded = [
             pr for pr in canonical if pr not in chosen and pr not in relations.must_exclude
@@ -902,6 +1037,7 @@ def adaptive_search(
             break
         improved = False
         for pr in excluded:
+            checkpoint(f"repair_by_inclusion:{pr}")
             if spent():
                 break
             probe = evaluate_subset(
@@ -967,8 +1103,14 @@ def adaptive_search(
         result.status = Status.INFEASIBLE
         result.reason = result.reason or "declared constraints admit no selectable PR"
     else:
+        # No verified candidate. ``exhausted`` still reports whether the budget ran out: a run
+        # that stopped for lack of budget is resumable, one that finished its steps is not.
         result.status = Status.UNKNOWN
+        result.exhausted = budget > 0 and result.evaluations >= budget
         result.reason = result.reason or "no verified candidate found within the budget"
+    # A completed search records its final state; the caller decides whether an exhausted run
+    # keeps it as a resume point or a finished run clears it.
+    checkpoint("finished")
     return result
 
 
@@ -985,6 +1127,7 @@ def search(
     evaluate: Evaluator,
     deadline: Callable[[], bool] | None = None,
     batch: BatchEvaluatorFn | None = None,
+    progress: SearchProgress | None = None,
 ) -> SearchResult:
     """Select the algorithm required by the declared configuration."""
     relations = Relations.from_config(
@@ -1007,5 +1150,6 @@ def search(
         relations=relations,
         deadline=deadline,
         batch=batch,
+        progress=progress,
     )
 

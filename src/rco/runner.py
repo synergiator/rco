@@ -19,11 +19,10 @@ from rco.models import (
     Outcome,
     Snapshot,
     Status,
-    digest,
     utc_now,
 )
-from rco.optimization import Relations, SearchResult, search
-from rco.store import Store, cache_key
+from rco.optimization import Relations, SearchProgress, SearchResult, search
+from rco.store import Store, cache_key, run_key
 from rco.verification import BackendUnavailable, Verifier
 
 
@@ -665,8 +664,15 @@ def run_optimize(
     max_evaluations_override: int | None = None,
     no_cache: bool = False,
     fresh_only: bool = False,
+    resume: bool = False,
 ) -> tuple[dict[str, Any], SearchResult]:
-    """Execute one optimization run end to end."""
+    """Execute one optimization run end to end.
+
+    ``resume`` continues a run recorded under the same snapshot and configuration instead of
+    starting the search over. Recorded observations are replayed rather than re-evaluated, and
+    ``max_evaluations`` is interpreted as the size of the *whole* search, which is what makes
+    "budget 12 then resume with budget 24" equal one run of 24.
+    """
     from rco.config import SearchMode
 
     if mode_override:
@@ -733,7 +739,7 @@ def run_optimize(
         if provider_notes:
             report["search"]["notes"].extend(provider_notes)
         store.save_run(
-            digest(snapshot.snapshot_digest() + config.config_digest()),
+            run_key(snapshot.snapshot_digest(), config.resume_digest()),
             snapshot.snapshot_digest(),
             config.config_digest(),
             str(report["search"]["status"]),
@@ -762,6 +768,20 @@ def run_optimize(
     def deadline() -> bool:
         return bool(deadline_at is not None and time.monotonic() >= deadline_at)
 
+    # Resume: a checkpoint recorded for the same snapshot and configuration continues the
+    # search. It is keyed on both digests, so a changed policy never resumes another run's work.
+    run_id = run_key(snapshot.snapshot_digest(), config.resume_digest())
+    # Progress is tracked on every run, not only on resume: whether this run exhausts its budget
+    # is unknown until it does, and a run that stops short must leave something to continue.
+    progress = SearchProgress()
+    resumed_from = 0
+    if resume:
+        recorded = store.load_checkpoint(run_id)
+        if recorded is not None:
+            progress = SearchProgress.from_dict(recorded)
+            resumed_from = progress.evaluations_spent
+            progress.resumed_from = resumed_from
+
     result = search(
         snapshot.canonical_ids,
         snapshot=snapshot,
@@ -769,6 +789,7 @@ def run_optimize(
         evaluate=inner,
         deadline=deadline,
         batch=batched.map,
+        progress=progress,
     )
 
     # Fresh, cache-independent verification of the selected candidate.
@@ -815,8 +836,33 @@ def run_optimize(
         # Declared limitations of the snapshot (missing token, API unreachable) belong with
         # the search notes so a reader of the report cannot take "open PRs" for granted.
         report["search"]["notes"].extend(provider_notes)
+    if result.exhausted:
+        # Only an exhausted search has somewhere to continue from. The budget stored is the
+        # size of the whole search, so a later resume does not have to guess how much to add.
+        store.save_checkpoint(
+            run_id,
+            snapshot.snapshot_digest(),
+            config.resume_digest(),
+            progress.phase,
+            {
+                **progress.to_dict(),
+                "budget": config.optimization.max_evaluations,
+            },
+        )
+    else:
+        # A finished search has nothing left to continue.
+        store.clear_checkpoint(run_id)
+    if resume:
+        report["resume"] = {
+            "resumed": resumed_from > 0,
+            # What the checkpoint contributed, and what this invocation actually executed.
+            "resumed_from": resumed_from,
+            "budget": config.optimization.max_evaluations,
+            "replayed": result.replayed,
+            "executed": result.evaluations - result.replayed,
+        }
     store.save_run(
-        digest(snapshot.snapshot_digest() + config.config_digest()),
+        run_key(snapshot.snapshot_digest(), config.resume_digest()),
         snapshot.snapshot_digest(),
         config.config_digest(),
         str(result.status),

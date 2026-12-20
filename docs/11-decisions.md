@@ -212,3 +212,30 @@ the operator accepts the caveat; for a real public-OSS demonstration the token p
 one. Tokens are read from the environment, redacted from every message and never persisted, so a
 leaked report cannot leak a credential. The cache (`.rco/github-cache` by default) is already
 gitignored.
+
+## ADR-013 — Resume replays recorded observations, and tracks progress on every run
+
+**Decision.** A run always records its search progress; a run that exhausts its budget persists it
+and a later `resume` continues from it. The persisted unit is the *observation* — one evaluated
+ordered candidate and its outcome — and resuming replays those observations instead of executing
+them again. Progress is identified by the snapshot and a resume digest that excludes
+`max_evaluations` and `wall_clock_seconds`.
+
+**Reason.** The search is deterministic given (snapshot, configuration, observations) and consults
+no wall clock or thread completion order, so replaying the observation list reconstructs exactly
+the state the interrupted run was in. The cheaper-looking alternative, recording *proposals*, does
+not reconstruct anything: proposals are derived from observations, and the whole-set probe, delta
+debugging and greedy steps each consume budget, so the proposal sequence alone cannot say which
+evaluations were spent.
+
+Resume cannot be keyed on the plain configuration digest, because the budget is part of it. Keying
+it there makes "run 12, then continue to 24" fail to find its own checkpoint — the exact defect the
+first implementation had, caught by the tests before delivery. Budget and deadline bound how far a
+search goes; a resume exists to raise them, so they are excluded from the identity and recorded
+inside the checkpoint instead.
+
+**Cost.** The checkpoint carries the whole observation list, so its size grows with the search: a
+run that spends 300 evaluations stores 300 entries. This is bounded by the evaluation budget, which
+is operator-declared, and it is the price of exactness. Replay is not free either — a resumed run
+re-walks the proposal sequence, it just does not re-execute verification — so the report publishes
+`replayed` and `executed` counts separately rather than presenting the total as work done now.
