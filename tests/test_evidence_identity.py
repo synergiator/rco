@@ -497,3 +497,132 @@ def test_a_pre_existing_database_gains_the_column_and_keeps_its_rows_unreadable(
         # The row is retained, not silently deleted: its presence is auditable.
         row = store._conn.execute("SELECT COUNT(*) AS n FROM evaluations").fetchone()
         assert row["n"] == 1
+
+
+def test_checkpoint_from_a_different_gate_contract_is_not_resumed(repo_factory, tmp_path):
+    """resume_digest must reject a checkpoint recorded under other gate semantics.
+
+    The run key is the snapshot plus the resume digest, so an unchanged gate timeout continues and
+    a changed one does not find the checkpoint at all.
+    """
+    from rco.runner import run_optimize
+    from rco.store import run_key
+
+    repo = repo_factory(fixtures.build_interactions_demo)
+    out = tmp_path / "out"
+
+    def optimize(config):
+        return run_optimize(
+            repo_path=str(repo.path),
+            base_ref="main",
+            config=config,
+            config_path=None,
+            output_dir=out,
+            resume=True,
+        )
+
+    # A budget this small cannot solve the fixture, so the run truly stops with a checkpoint.
+    first = base_config(max_evaluations=3, test=["true"], timeout_seconds=600)
+    report, _ = optimize(first)
+    snapshot_digest = report["snapshot"]["digest"]
+
+    with Store(out / "state.sqlite3") as store:
+        assert store.load_checkpoint(run_key(snapshot_digest, first.resume_digest())) is not None
+
+    changed = base_config(max_evaluations=3, test=["true"], timeout_seconds=60)
+    with Store(out / "state.sqlite3") as store:
+        assert store.load_checkpoint(run_key(snapshot_digest, changed.resume_digest())) is None, (
+            "a checkpoint recorded under a different gate timeout must not be resumed"
+        )
+
+
+def test_checkpoint_is_found_when_only_the_budget_is_raised(repo_factory, tmp_path):
+    """The converse: raising the budget must find the checkpoint, or resume cannot work at all."""
+    from rco.runner import run_optimize
+    from rco.store import run_key
+
+    repo = repo_factory(fixtures.build_interactions_demo)
+    out = tmp_path / "out"
+    small = base_config(max_evaluations=3, test=["true"], timeout_seconds=600)
+    report, _ = run_optimize(
+        repo_path=str(repo.path),
+        base_ref="main",
+        config=small,
+        config_path=None,
+        output_dir=out,
+        resume=True,
+    )
+    larger = base_config(max_evaluations=50, test=["true"], timeout_seconds=600)
+    assert larger.resume_digest() == small.resume_digest()
+
+    with Store(out / "state.sqlite3") as store:
+        assert store.load_checkpoint(run_key(report["snapshot"]["digest"], larger.resume_digest()))
+
+
+def test_resolver_pulls_when_the_image_is_not_local(monkeypatch):
+    """``docker run`` pulls implicitly; ``docker image inspect`` does not.
+
+    Resolution must therefore reach the same result the subsequent run would have: if the image
+    is absent locally, pull it, then inspect. Failing here would reject configurations that
+    worked before this change.
+    """
+    from rco import verification
+
+    calls: list[list[str]] = []
+    digests = iter(["", "python@sha256:" + "d" * 64])
+
+    class Completed:
+        def __init__(self, stdout: str, returncode: int = 0) -> None:
+            self.stdout = stdout
+            self.stderr = ""
+            self.returncode = returncode
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[1] == "image":
+            digest = next(digests)
+            if not digest:
+                return Completed("", returncode=1)
+            return Completed(digest)
+        return Completed("")
+
+    monkeypatch.setattr(verification.subprocess, "run", fake_run)
+    monkeypatch.setattr(verification.shutil, "which", lambda name: "/usr/bin/docker")
+
+    resolved = verification.resolve_image_digest("python:3.12-slim")
+    assert resolved == "python@sha256:" + "d" * 64
+    verbs = [call[1:3] for call in calls]
+    assert verbs[0] == ["image", "inspect"]
+    assert verbs[1] == ["pull", "python:3.12-slim"], "the image must be pulled before re-inspecting"
+    assert verbs[2] == ["image", "inspect"]
+
+
+def test_argv_inspection_needs_no_engine_when_the_image_is_pinned(tmp_path, monkeypatch):
+    """Pinning a digest is the documented way to run without an engine.
+
+    The security flags in the argv are a property of the configuration, so inspecting them must
+    not depend on a Docker daemon being reachable.
+    """
+    from rco import verification
+
+    def no_engine(name: str):  # pragma: no cover - must never be consulted
+        return None
+
+    # ``subprocess.run`` is still imported; the point is that resolution is not attempted.
+    def explode(*args, **kwargs):  # pragma: no cover - must never run
+        raise AssertionError("a pinned image must not be resolved")
+
+    monkeypatch.setattr(verification, "resolve_image_digest", explode)
+    config = RunConfig.model_validate(
+        {
+            "verification": {
+                "backend": "container",
+                "image": "python:3.12-slim",
+                "image_digest": "sha256:" + "e" * 64,
+                "test": ["true"],
+            }
+        }
+    )
+    argv = verification.Verifier(config)._container_argv(tmp_path, 1, "true")
+    assert "python@sha256:" + "e" * 64 in argv
+    assert argv[argv.index("--network") + 1] == "none"

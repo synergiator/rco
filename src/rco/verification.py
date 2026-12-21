@@ -39,6 +39,11 @@ def backend_available(config: VerificationConfig) -> bool:
 def resolve_image_digest(image: str) -> str:
     """Resolve a container tag to an immutable ``image@sha256:`` reference.
 
+    ``docker run`` pulls an absent image implicitly; ``docker image inspect`` does not. Resolution
+    therefore has to reach the same result the subsequent run would have: inspect, and if the
+    image is absent, pull it and inspect again. Skipping the pull would reject configurations that
+    worked before resolution existed.
+
     Raises :class:`BackendUnavailable` when no engine can answer. Resolution failure is not a
     candidate failure and must not be treated as one: verifying something whose identity is
     unknown is exactly what the evidence schema exists to prevent.
@@ -49,6 +54,32 @@ def resolve_image_digest(image: str) -> str:
             f"cannot resolve image {image!r}: no docker or podman on PATH; pin "
             "verification.image_digest to run without an engine"
         )
+    reference = _inspect_digest(engine, image)
+    if reference is None:
+        pulled = subprocess.run(
+            [engine, "pull", image],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,
+        )
+        if pulled.returncode != 0:
+            raise BackendUnavailable(
+                f"cannot resolve image {image!r}: pull failed: "
+                f"{(pulled.stderr or '').strip()[:200]}; pin verification.image_digest to run "
+                "without an engine"
+            )
+        reference = _inspect_digest(engine, image)
+    if reference is None:
+        raise BackendUnavailable(
+            f"cannot resolve image {image!r} to a digest: no RepoDigests entry after pull; pin "
+            "verification.image_digest to run without an engine"
+        )
+    return reference
+
+
+def _inspect_digest(engine: str, image: str) -> str | None:
+    """The ``repo@sha256:`` reference the engine knows for ``image``, or ``None`` if unknown."""
     completed = subprocess.run(
         [engine, "image", "inspect", "--format", "{{index .RepoDigests 0}}", image],
         capture_output=True,
@@ -58,11 +89,7 @@ def resolve_image_digest(image: str) -> str:
     )
     reference = (completed.stdout or "").strip()
     if completed.returncode != 0 or "@sha256:" not in reference:
-        raise BackendUnavailable(
-            f"cannot resolve image {image!r} to a digest: "
-            f"{(completed.stderr or 'no RepoDigests entry').strip()[:200]}; pin "
-            "verification.image_digest to run without an engine"
-        )
+        return None
     return reference
 
 
