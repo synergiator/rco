@@ -197,12 +197,29 @@ class Candidate:
 
 @dataclass(frozen=True, slots=True)
 class StepResult:
+    """One executed gate command.
+
+    ``exit_code`` is what the command returned, or ``None`` when it never ran. The remaining
+    fields separate states that share or lack an exit code: a timed-out step is recorded as such
+    rather than by the convention that exit status 124 means timeout, and a step killed by a
+    signal is visible as a negative ``exit_code`` instead of being a candidate failure.
+    """
+
     name: str
     category: str
     command: str
     exit_code: int | None
     duration_ms: int
     log_tail: str = ""
+    #: The verifier's own timeout fired. Distinct from a command that returned 124.
+    timed_out: bool = False
+    #: The command could not be started at all (an OSError, or a transport failure).
+    start_failed: bool = False
+
+    @property
+    def signalled(self) -> bool:
+        """True when a signal terminated the command: the environment killed it."""
+        return self.exit_code is not None and self.exit_code < 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -212,6 +229,8 @@ class StepResult:
             "exit_code": self.exit_code,
             "duration_ms": self.duration_ms,
             "log_tail": self.log_tail,
+            "timed_out": self.timed_out,
+            "start_failed": self.start_failed,
         }
 
 

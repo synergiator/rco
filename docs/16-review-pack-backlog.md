@@ -98,16 +98,14 @@ twice. The bound is below the true optimum.
 ### Confirmed by reading the code, not yet reproduced
 
 These were checked against the current source and are consistent with the pack, but were not driven
-to a failing execution. They are planned work, not established defects:
+to a failing execution. They are planned work, not established defects. `RCO-03` and `RCO-04` have
+since been reproduced and fixed, and their entries removed from this list.
 
 - `verification._base_env` returns `{**os.environ}`, so candidate code runs with the full host
   environment (RCO-08).
 - `verify_base` calls `verifier.verify` once and ignores `verification.attempts` (RCO-06).
 - `_fresh_verification` re-integrates from base but verifies only the final state, never
   incremental prefixes (RCO-05).
-- `_evaluate_attempt` returns the *prefix* as `Evaluation.candidate` on prefix failure while the
-  cache key was built from the full requested order (RCO-03).
-- Any non-zero `git merge` becomes `MERGE_CONFLICT` with no inspection of why (RCO-04).
 - `_baseline_orders`' `low-overlap` sorts by `len(changed_files)`, which measures diff size rather
   than overlap (RCO-19).
 - `build_report` falls back to `base_evaluation.outcome` for `verification_result`, so a passing
@@ -199,14 +197,14 @@ The dependency DAG is the pack's, reproduced in the beads workspace (47 blocking
 epic is a parent rather than a prerequisite, so it does not block wave 1). Topological waves, with
 the two that have landed marked:
 
-1. `RCO-01` ✅, `RCO-14` ✅ (bound defect only), `RCO-02`, `RCO-03`, `RCO-04`, `RCO-10`, `RCO-12`
+1. `RCO-01` ✅, `RCO-14` ✅ (bound defect only), `RCO-02` ✅, `RCO-03` ✅, `RCO-04` ✅, `RCO-10`, `RCO-12`
 2. `RCO-05`, `RCO-08`, `RCO-13`, `RCO-14`, `RCO-17`, `RCO-20`
 3. `RCO-06`, `RCO-07`, `RCO-09`, `RCO-18`, `RCO-21`, `RCO-22`
 4. `RCO-11`, `RCO-15`
 5. `RCO-16`, `RCO-23`
 
-Wave 1 is unblocked and available: seven P0/P1 issues covering proof soundness, evidence identity,
-strict budgets and the overlap heuristic. Wave 2 opens as its prerequisites close.
+Wave 1 is unblocked and available: `RCO-10` and `RCO-12` remain, covering gate semantics and
+strict budgets. Wave 2 opens as its prerequisites close.
 
 ## Working rules for this backlog
 
@@ -240,11 +238,18 @@ seam exists. Bringing them in means one module at a time, alongside the issue th
 | --- | --- | --- |
 | `RCO-01` | fixed | `tests/review_regression/test_rco_01_exact_optimum.py` (23 cases, green) |
 | `RCO-14` (bound defect only) | fixed | `tests/test_bound_soundness.py` (63 cases, green) |
+| `RCO-02` | fixed | `tests/test_evidence_identity.py` (36 cases, green; ADR-016) |
+| `RCO-03` | fixed | `tests/test_prefix_identity.py` (10 cases, green; ADR-017) |
+| `RCO-04` | fixed | `tests/test_failure_classification.py` (35 cases, green; ADR-018) |
 
-Both were proof-soundness defects that produced a certified bound below the true optimum, and both
-were reproduced as failing assertions before the fix. The decisions are recorded as ADR-014 (a
-cardinality level is closed only by conclusive failures on that level) and ADR-015 (the matching
-bound is computed over the selectable set, to a fixpoint) in
+Each was reproduced as a failing assertion before the fix. `RCO-01` and `RCO-14` produced a
+certified bound below the true optimum; `RCO-02` keyed stored verdicts on less than the contract
+that produced them; `RCO-03` stored a verdict about one order under another order's key; `RCO-04`
+turned non-conflict failures into certified infeasibility. The decisions are ADR-014 (a
+cardinality level is closed only by conclusive failures on that level), ADR-015 (the matching
+bound is computed over the selectable set, to a fixpoint), ADR-016 (evidence identity is the
+whole verification contract), ADR-017 (a prefix failure is evidence about the requested order)
+and ADR-018 (a conclusive failure requires positive, candidate-specific evidence) in
 [`11-decisions.md`](11-decisions.md).
 
 The implementations are not the pack's files. The pack ships no licence, so its tests are treated as

@@ -22,7 +22,7 @@ CONFIG_VERSION = 1
 #: Version of the persisted-evidence schema. Bumping it invalidates every record written under an
 #: older version, because the meaning of a stored verdict changed and old records must not be
 #: reinterpreted under new semantics.
-EVIDENCE_SCHEMA_VERSION = 2
+EVIDENCE_SCHEMA_VERSION = 3
 
 #: Environment variables whose *values* are never persisted. Their presence is part of identity
 #: (a contract that reads a different token store is a different contract); the value is hashed so

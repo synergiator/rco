@@ -44,11 +44,29 @@ order and the failing prefix is recorded separately as `failed_prefix` with its 
 commit; the evidence is scoped to the request, never to the shorter prefix
 ([`11-decisions.md`](11-decisions.md) ADR-017).
 
-**Outcome classification.** Setup failures are `INFRASTRUCTURE_FAILURE`; build and test
-failures are distinct; exit 124 is `TIMEOUT`; differing outcomes across `verification.attempts`
-attempts is `FLAKY`. Only `MERGE_CONFLICT`, `BUILD_FAILURE` and `TEST_FAILURE` may inform a
-proof. The fresh re-verification that gates the export uses the same attempt loop, so a flaky
-gate is `FLAKY` in both places rather than passing the final check by luck.
+**Outcome classification.** Only positive, candidate-specific evidence is conclusive. Setup
+failures are `INFRASTRUCTURE_FAILURE`; build and test failures are distinct; a timeout is
+recorded by the verifier when its own timer fires (`StepResult.timed_out`), so a command that
+merely returns 124 is an ordinary failing test. Differing outcomes across
+`verification.attempts` attempts is `FLAKY`. Only `MERGE_CONFLICT`, `BUILD_FAILURE` and
+`TEST_FAILURE` may inform a proof.
+
+Git integration is typed: `IntegrationStatus` is `OK`, `CONFLICT` or `ERROR`, and
+`MERGE_CONFLICT` is assigned only when `git diff --diff-filter=U` reports unmerged paths with
+the probe itself succeeding. A non-zero merge without unmerged entries (missing object,
+permission error, disk failure, rejected hook) is `ERROR` -> `INFRASTRUCTURE_FAILURE`, and the
+raw exit status and a bounded diagnostic are kept in `IntegrationResult.returncode`/`detail`,
+with the per-step status in `IntegrationState.returncode`.
+Subprocess signals (negative exit codes) are `INFRASTRUCTURE_FAILURE`. Reserved shell and engine
+statuses are classified without free-text matching: 126/127 on both backends, 125 only as a
+container-engine error (a local gate may return 125 as its own verdict), and 137/143 as
+`UNRESOLVED` because a SIGKILL is not proof of OOM: on the container backend `--rm` removes
+the container so the engine's OOM flag cannot be read afterwards, and on the local backend a
+host OOM-kill and an external kill look the same.
+The fresh re-verification that gates the export uses the same attempt loop and the same
+classification, so a flaky gate is `FLAKY` in both places rather than passing the final check by
+luck. When it fails, `release_candidate` carries the outcome and the detail beside
+`verified: false`, so the reader can tell a failing gate from an infrastructure error.
 
 **Evidence identity.** A stored verdict is keyed on the whole verification contract -- snapshot,
 ordered candidate, ordering policy, verification policy, backend, gate commands, effective

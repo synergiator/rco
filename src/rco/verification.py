@@ -136,6 +136,42 @@ def _actionable_stderr(prefix: str, stderr: str) -> bool:
     return any(marker.lower() in haystack for marker in markers)
 
 
+#: Exit statuses that cannot be attributed to the candidate. On both backends 126/127 mean the
+#: shell could not invoke the command (not executable / not found), and 137/143 are 128 +
+#: SIGKILL/SIGTERM, meaning something outside the gate's own verdict removed the process. 125 is
+#: reserved for a container-engine error only: a local gate is free to return 125 as its own
+#: verdict. 137 is not proof of OOM -- the container is removed by ``--rm``, so the engine note
+#: cannot be asked afterwards, and OOM is one of several ways to die that way.
+_SIGNAL_EXITS: dict[int, tuple[Outcome, str]] = {
+    137: (
+        Outcome.UNRESOLVED,
+        "the process was killed by SIGKILL; OOM and external kill are indistinguishable here",
+    ),
+    143: (Outcome.UNRESOLVED, "the process was terminated by SIGTERM (external termination)"),
+}
+_INVOKE_EXITS: dict[int, tuple[Outcome, str]] = {
+    126: (Outcome.INFRASTRUCTURE_FAILURE, "the command could not be invoked"),
+    127: (Outcome.INFRASTRUCTURE_FAILURE, "the command was not found (missing runtime)"),
+}
+_CONTAINER_ONLY_EXITS: dict[int, tuple[Outcome, str]] = {
+    125: (Outcome.INFRASTRUCTURE_FAILURE, "the container engine reported an error"),
+}
+
+
+def ambiguous_exit(code: int, backend: str) -> tuple[Outcome, str] | None:
+    """The classification for an exit status that is not a candidate verdict, or ``None``.
+
+    Reserved statuses are recognised as infrastructure or unknown rather than a failing test.
+    ``None`` means the code is the gate's own verdict and stays a candidate failure.
+    """
+    for table in (_SIGNAL_EXITS, _INVOKE_EXITS):
+        if code in table:
+            return table[code]
+    if backend == "container" and code in _CONTAINER_ONLY_EXITS:
+        return _CONTAINER_ONLY_EXITS[code]
+    return None
+
+
 def _container_name(worktree: Path, sequence: int) -> str:
     return f"rco-{worktree.name}-{sequence}".replace("/", "-")[:63]
 
@@ -201,20 +237,55 @@ class Verifier:
             for index, command in enumerate(commands, start=1):
                 step = self._run_step(worktree, category, index, command)
                 steps.append(step)
-                if step.exit_code is None:
-                    return GateResult(
-                        outcome=Outcome.INFRASTRUCTURE_FAILURE,
-                        steps=tuple(steps),
-                        detail=f"{category} step {index} could not start",
-                        duration_ms=int((time.monotonic() - started) * 1000),
-                    )
-                if step.exit_code == 124:
+                if step.timed_out:
+                    # Recorded by the verifier when its own timeout fired. A command that
+                    # *returned* 124 is an ordinary failing test, not this state. This is
+                    # checked before the exit-code test because a timed-out step has no exit
+                    # code of its own.
                     return GateResult(
                         outcome=Outcome.TIMEOUT,
                         steps=tuple(steps),
                         detail=(
                             f"{category} step {index} exceeded "
                             f"{self.verification.timeout_seconds}s"
+                        ),
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+                if step.start_failed or step.exit_code is None:
+                    return GateResult(
+                        outcome=Outcome.INFRASTRUCTURE_FAILURE,
+                        steps=tuple(steps),
+                        detail=f"{category} step {index} could not start",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+                if step.signalled:
+                    # A signal removed the process; that is the environment, not the candidate.
+                    return GateResult(
+                        outcome=Outcome.INFRASTRUCTURE_FAILURE,
+                        steps=tuple(steps),
+                        detail=(
+                            f"{category} step {index} was terminated by signal "
+                            f"{-step.exit_code}"
+                        ),
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+                if step.exit_code != 0 and (
+                    ambiguous := ambiguous_exit(
+                        step.exit_code, self.verification.backend.value
+                    )
+                ):
+                    # A shell or container-engine reserved status, or 128 + signal, does not
+                    # say the candidate failed its gates. Fail closed: an unknown is never a
+                    # licence to prove infeasibility. The reason is recorded so a reader can
+                    # tell which ambiguity was hit (exit 137 is documented as unresolved
+                    # because OOM cannot be confirmed once the container has been removed).
+                    ambiguous_outcome, reason = ambiguous
+                    return GateResult(
+                        outcome=ambiguous_outcome,
+                        steps=tuple(steps),
+                        detail=(
+                            f"{category} step {index} exited {step.exit_code}: {reason} "
+                            f"({command})"
                         ),
                         duration_ms=int((time.monotonic() - started) * 1000),
                     )
@@ -271,9 +342,10 @@ class Verifier:
                 name=f"{category}-{index}",
                 category=category,
                 command=command,
-                exit_code=124,
+                exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 log_tail=_tail((exc.stdout or "") if isinstance(exc.stdout, str) else ""),
+                timed_out=True,
             )
         except OSError as exc:
             return StepResult(
@@ -283,6 +355,7 @@ class Verifier:
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 log_tail=str(exc),
+                start_failed=True,
             )
         return StepResult(
             name=f"{category}-{index}",
@@ -351,9 +424,10 @@ class Verifier:
                 name=f"{category}-{index}",
                 category=category,
                 command=command,
-                exit_code=124,
+                exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 log_tail="container execution timed out",
+                timed_out=True,
             )
         except OSError as exc:
             return StepResult(
@@ -363,6 +437,7 @@ class Verifier:
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 log_tail=str(exc),
+                start_failed=True,
             )
         if completed.returncode != 0 and _actionable_stderr("container", completed.stderr):
             return StepResult(
@@ -372,6 +447,7 @@ class Verifier:
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 log_tail=_tail(completed.stderr),
+                start_failed=True,
             )
         return StepResult(
             name=f"{category}-{index}",
