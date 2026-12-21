@@ -389,10 +389,14 @@ def build_report(
             "duration_ms": fresh.duration_ms,
         }
     elif result.incumbent is not None:
+        # Keep the classification reason: "did not pass" cannot be acted on, and a reader has
+        # to be able to tell a failing gate from an infrastructure error.
         report["release_candidate"] = {
             "verified": False,
             "fresh_verification": False,
             "reason": "the selected candidate did not pass independent re-verification",
+            "outcome": str(fresh.outcome) if fresh is not None else None,
+            "detail": fresh.detail if fresh is not None else "",
         }
     return report
 

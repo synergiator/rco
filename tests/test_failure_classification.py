@@ -415,3 +415,39 @@ def test_an_old_record_with_exit_124_is_not_replayed_under_the_new_convention(tm
         assert store.get_evaluation("legacy-key") is None, (
             "a verdict recorded under the old classification must not be replayed"
         )
+
+
+def test_a_failed_fresh_reverification_reports_its_classification(
+    repo_factory, tmp_path, monkeypatch
+):
+    """``verified: false`` alone cannot be acted on; the report must say why it failed."""
+    from dataclasses import replace
+
+    from rco import runner
+    from rco.runner import run_optimize
+
+    repo = repo_factory(fixtures.build_all_compatible)
+    original = runner._fresh_verification
+
+    def infrastructure_failure(**kwargs):
+        return replace(
+            original(**kwargs),
+            outcome=Outcome.INFRASTRUCTURE_FAILURE,
+            detail="test step 1 exited 137: the process was killed by SIGKILL; OOM and external "
+            "kill are indistinguishable here",
+        )
+
+    monkeypatch.setattr(runner, "_fresh_verification", infrastructure_failure)
+    report, _ = run_optimize(
+        repo_path=str(repo.path),
+        base_ref="main",
+        config=config(),
+        config_path=None,
+        output_dir=tmp_path / "out",
+    )
+    rc = report["release_candidate"]
+    assert rc["verified"] is False
+    assert rc["fresh_verification"] is False
+    assert rc["outcome"] == str(Outcome.INFRASTRUCTURE_FAILURE)
+    assert "OOM" in rc["detail"]
+    assert report["exported_ref"] is None

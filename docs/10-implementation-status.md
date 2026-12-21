@@ -64,7 +64,8 @@ the container so the engine's OOM flag cannot be read afterwards, and on the loc
 host OOM-kill and an external kill look the same.
 The fresh re-verification that gates the export uses the same attempt loop and the same
 classification, so a flaky gate is `FLAKY` in both places rather than passing the final check by
-luck.
+luck. When it fails, `release_candidate` carries the outcome and the detail beside
+`verified: false`, so the reader can tell a failing gate from an infrastructure error.
 
 **Evidence identity.** A stored verdict is keyed on the whole verification contract -- snapshot,
 ordered candidate, ordering policy, verification policy, backend, gate commands, effective

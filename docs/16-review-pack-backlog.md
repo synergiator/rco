@@ -240,7 +240,7 @@ seam exists. Bringing them in means one module at a time, alongside the issue th
 | `RCO-14` (bound defect only) | fixed | `tests/test_bound_soundness.py` (63 cases, green) |
 | `RCO-02` | fixed | `tests/test_evidence_identity.py` (36 cases, green; ADR-016) |
 | `RCO-03` | fixed | `tests/test_prefix_identity.py` (10 cases, green; ADR-017) |
-| `RCO-04` | fixed | `tests/test_failure_classification.py` (32 cases, green; ADR-018) |
+| `RCO-04` | fixed | `tests/test_failure_classification.py` (33 cases, green; ADR-018) |
 
 Each was reproduced as a failing assertion before the fix. `RCO-01` and `RCO-14` produced a
 certified bound below the true optimum; `RCO-02` keyed stored verdicts on less than the contract
