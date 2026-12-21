@@ -225,7 +225,6 @@ def test_failure_observation_conclusiveness_follows_the_classification():
 
 # -- container and engine classification -----------------------------------------------
 
-PINNED = "example@sha256:" + "a" * 64
 
 
 def container_config(test: str = "true") -> RunConfig:
