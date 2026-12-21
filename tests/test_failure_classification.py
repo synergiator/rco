@@ -326,3 +326,92 @@ def test_exit_126_and_127_are_infrastructure_on_both_backends(tmp_path):
     for code in (126, 127):
         local = Verifier(config(f"exit {code}")).verify(tmp_path)
         assert local.outcome is Outcome.INFRASTRUCTURE_FAILURE, code
+
+
+def test_a_gate_that_cannot_start_is_infrastructure_and_carries_the_error(tmp_path, monkeypatch):
+    """A missing executable or a failed spawn is not a candidate failure."""
+
+    def explode(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "docker")
+
+    monkeypatch.setattr(subprocess, "run", explode)
+    result = Verifier(container_config()).verify(tmp_path)
+    assert result.outcome is Outcome.INFRASTRUCTURE_FAILURE
+    assert result.steps and result.steps[0].start_failed is True
+    assert "docker" in result.steps[0].log_tail
+
+
+def test_a_timed_out_step_records_no_exit_code_and_the_timeout_flag(tmp_path, monkeypatch):
+    """The timeout is recorded by the verifier's timer, not inferred from an exit status."""
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    result = Verifier(config("true")).verify(tmp_path)
+    assert result.outcome is Outcome.TIMEOUT
+    step = result.steps[0]
+    assert step.timed_out is True
+    assert step.exit_code is None, "a timed-out step never returned a status of its own"
+    assert step.start_failed is False
+
+
+def test_timeout_and_start_failure_survive_the_serialization_round_trip(tmp_path, monkeypatch):
+    """A stored verdict must not lose how the step ended."""
+    from rco.store import evaluation_from_dict
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    timed_out = Verifier(config("true")).verify(tmp_path)
+    payload = {
+        "candidate": {"ordered_ids": []},
+        "outcome": str(timed_out.outcome),
+        "steps": [step.to_dict() for step in timed_out.steps],
+    }
+    restored = evaluation_from_dict(payload)
+    assert restored.outcome is Outcome.TIMEOUT
+    assert restored.steps[0].timed_out is True
+    assert restored.steps[0].exit_code is None
+
+
+def test_an_old_record_with_exit_124_is_not_replayed_under_the_new_convention(tmp_path):
+    """Per deserialisation, ``exit_code: 124`` with ``timed_out=False`` would read as TEST_FAILURE.
+
+    That is why the schema version has to stop such a row being read at all: the old convention
+    encoded a timeout in the exit code, and the new one does not.
+    """
+    from rco.config import EVIDENCE_SCHEMA_VERSION
+    from rco.models import Candidate, Evaluation, StepResult
+
+    legacy_step = StepResult(
+        name="test-1",
+        category="test",
+        command="true",
+        exit_code=124,
+        duration_ms=1,
+    )
+    legacy = Evaluation(
+        candidate=Candidate(()),
+        outcome=Outcome.TIMEOUT,
+        duration_ms=1,
+        steps=(legacy_step,),
+    )
+    assert legacy_step.timed_out is False, "absent flag defaults to False"
+    assert Evaluation(
+        candidate=Candidate(()),
+        outcome=Outcome.TEST_FAILURE,
+        duration_ms=0,
+    ).conclusive_failure is True
+
+    with Store(tmp_path / "legacy.sqlite3") as store:
+        store.put_evaluation("legacy-key", "snap", legacy)
+        store._conn.execute(
+            "UPDATE evaluations SET evidence_schema_version = ? WHERE cache_key = ?",
+            (EVIDENCE_SCHEMA_VERSION - 1, "legacy-key"),
+        )
+        store._conn.commit()
+        assert store.get_evaluation("legacy-key") is None, (
+            "a verdict recorded under the old classification must not be replayed"
+        )

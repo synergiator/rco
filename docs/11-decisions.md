@@ -455,10 +455,13 @@ pull fails and raises `BackendUnavailable`. That is the RCO-02 behaviour working
 pack test predates or conflicts with it. Our tests pin `image_digest`, which is the documented
 way to run without an engine.
 
-**Test.** `tests/test_failure_classification.py` (28 cases): real conflict conclusive with paths;
+**Test.** `tests/test_failure_classification.py` (32 cases): real conflict conclusive with paths;
 six non-conflict merge errors inconclusive; raw return code kept; exit 124 a test failure;
 negative return codes inconclusive; 125/126/127/137/143 classified with 125 backend-specific;
 137 detail states the OOM ambiguity; ordinary exit 1 and container exit 3 still conclusive;
 provisioning stderr only downgrades; free text never certifies; an infrastructure failure on the
 true optimum leaves `upper_bound` at 3 rather than lowering it; inconclusive observations leave
-the certified bound at K with zero constraints.
+the certified bound at K with zero constraints; a gate that cannot start is infrastructure with
+the OSError kept; a timed-out step records `timed_out=True` and `exit_code=None`; the new step
+fields survive serialisation; and an old row with `exit_code: 124` is refused on read by the
+schema gate rather than reinterpreted.
