@@ -48,9 +48,23 @@ proof. The fresh re-verification that gates the export uses the same attempt loo
 gate is `FLAKY` in both places rather than passing the final check by luck.
 
 **Bounds.** The certified upper bound comes from the declared relations: greedy matching in the
-incompatibility graph plus must-exclude and broken-dependency propagation. It is sound and
-deliberately weak — a CP-SAT model replaces it in milestone 2. `OPTIMAL` is reported only when a
-verified incumbent meets the bound (or the exhaustive sweep proved it).
+incompatibility graph plus must-exclude and dependency propagation. It is sound and deliberately
+weak — a CP-SAT model replaces it in milestone 2. `OPTIMAL` is reported only when a verified
+incumbent meets the bound (or the exhaustive sweep proved it).
+
+Both deductions run over the *selectable* set, not over every id. A PR whose dependency is
+excluded or absent cannot be selected either, and the exclusion cascades to its own dependents,
+so the selectable set is reduced to a fixpoint before anything is subtracted. Matching pairs are
+then formed only inside that set: pairing a selectable PR with an already-unselectable one would
+subtract it twice and certify a bound below the true optimum. A PR whose `must_include` member is
+absent from the universe makes every subset inadmissible, so the bound is 0.
+
+**Exact mode and unresolved cardinalities.** The exhaustive sweep certifies a size as closed only
+when every admissible candidate on that level failed conclusively. An inconclusive outcome
+(timeout, infrastructure failure, flaky, unresolved) leaves that level open, so a pass found
+below it is `FEASIBLE` with the largest open level as its upper bound. A timeout on the same
+level as the pass opens nothing: that size is achieved by the pass and everything above it was
+closed separately.
 
 **Determinism.** Candidate generation is seeded; evaluation batches are level-synchronous and
 results are consumed in submission order, so worker completion order cannot change a decision.

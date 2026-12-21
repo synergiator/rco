@@ -63,9 +63,12 @@ Failing cases per issue (only non-zero entries):
 | RCO-09 | 3 | RCO-19 | 1 |
 | RCO-10 | 6 | | |
 
-### Two P0 proof-soundness defects, reproduced directly
+### Two P0 proof-soundness defects, reproduced directly and since fixed
 
-Both break the guarantee RCO rests on: that a certified bound contains the true optimum.
+Both broke the guarantee RCO rests on: that a certified bound contains the true optimum. Both were
+reproduced as failing assertions, fixed, and are now covered by green tests (see
+[What has landed](#what-has-landed)). The reproductions below are kept because they are the
+evidence the fixes answer.
 
 **RCO-01 — `exhaustive_search` certifies OPTIMAL across an unresolved larger order.**
 Five PRs, only the size-5 order returns `TIMEOUT`, one size-4 order passes:
@@ -78,7 +81,7 @@ An order that was never resolved admits a feasible set of size 5, so the true op
 and `upper_bound=4` is below it. The implementation tracks a single `inconclusive` flag and returns
 on the first smaller pass.
 
-**RCO-19 (COVERAGE finding) — `independent_set_upper_bound` double-counts a blocked vertex.**
+**RCO-14 (COVERAGE finding) — `independent_set_upper_bound` double-counts a blocked vertex.**
 Eligible `{1,2,3}`, exclude `3`, `1` depends on `3`, `1` incompatible with `2`:
 
 ```
@@ -190,9 +193,10 @@ offline snapshot export/import as a command.
 ## Sequencing
 
 The dependency DAG is the pack's, reproduced in the beads workspace (47 blocking edges; the anchor
-epic is a parent rather than a prerequisite, so it does not block wave 1). Topological waves:
+epic is a parent rather than a prerequisite, so it does not block wave 1). Topological waves, with
+the two that have landed marked:
 
-1. `RCO-01`, `RCO-02`, `RCO-03`, `RCO-04`, `RCO-10`, `RCO-12`, `RCO-19`
+1. `RCO-01` ✅, `RCO-14` ✅ (bound defect only), `RCO-02`, `RCO-03`, `RCO-04`, `RCO-10`, `RCO-12`
 2. `RCO-05`, `RCO-08`, `RCO-13`, `RCO-14`, `RCO-17`, `RCO-20`
 3. `RCO-06`, `RCO-07`, `RCO-09`, `RCO-18`, `RCO-21`, `RCO-22`
 4. `RCO-11`, `RCO-15`
@@ -226,3 +230,31 @@ every issue:
 The pack cannot be copied wholesale into `tests/` on the strength of its green subset: 83 of the 149
 existing-interface cases are red by design, and all 17 contract cases are red until the benchmark
 seam exists. Bringing them in means one module at a time, alongside the issue that turns it green.
+
+## What has landed
+
+| Issue | Status | Evidence |
+| --- | --- | --- |
+| `RCO-01` | fixed | `tests/review_regression/test_rco_01_exact_optimum.py` (23 cases, green) |
+| `RCO-14` (bound defect only) | fixed | `tests/test_bound_soundness.py` (63 cases, green) |
+
+Both were proof-soundness defects that produced a certified bound below the true optimum, and both
+were reproduced as failing assertions before the fix. The decisions are recorded as ADR-014 (a
+cardinality level is closed only by conclusive failures on that level) and ADR-015 (the matching
+bound is computed over the selectable set, to a fixpoint) in
+[`11-decisions.md`](11-decisions.md).
+
+The implementations are not the pack's files. The pack ships no licence, so its tests are treated as
+a specification of behaviour and re-implemented against this repository's models and conventions.
+What was adopted directly is its *testing* structure: `tests/independent_oracle.py` (a passing-order
+table that never consults the optimizer) and `tests/test_independent_fixtures.py` (self-tests for
+the disposable Git fixtures, plus the Git-configuration isolation the pack's `conftest.py` applies).
+
+### Why the independent oracle was needed at all
+
+`tests/test_properties.py` judged `exhaustive_search` against itself, so it could not see a defect
+shared by both sides. That is how `RCO-01` survived a suite of 266 tests: the adaptive search was
+compared to a reference that reported the same wrong answer. Soundness claims about a bounded
+search need truth from outside the search, and `tests/independent_oracle.py` supplies it. Where a
+test can brute-force the optimum from the declared relations, as `tests/test_bound_soundness.py`
+does, it restates admissibility rather than calling `Relations.admissible`, for the same reason.

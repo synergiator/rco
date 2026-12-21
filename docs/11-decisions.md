@@ -239,3 +239,63 @@ run that spends 300 evaluations stores 300 entries. This is bounded by the evalu
 is operator-declared, and it is the price of exactness. Replay is not free either — a resumed run
 re-walks the proposal sequence, it just does not re-execute verification — so the report publishes
 `replayed` and `executed` counts separately rather than presenting the total as work done now.
+
+---
+
+## ADR-014 — A cardinality level is closed only by conclusive failures on that level
+
+**Decision.** The exhaustive sweep reports `OPTIMAL` only when every cardinality above the pass
+failed conclusively. An inconclusive candidate (timeout, infrastructure failure, flaky, unresolved)
+leaves its level open; a pass below an open level is `FEASIBLE`, with the largest open level as the
+upper bound and the incumbent's size as the lower bound. An inconclusive candidate on the pass's own
+level opens nothing.
+
+**Reason.** The previous implementation returned on the first pass and discarded the record of
+inconclusive outcomes it had already collected, so a five-PR instance whose size-5 order timed out
+and whose size-4 order passed reported `OPTIMAL` with bound 4. `docs/05-optimization.md` already
+required the weaker claim ("a passing candidate is optimal only after all larger candidates are
+conclusively excluded"); the sweep did not implement its own specification. `exhaustive_search` is
+the reference the adaptive search is judged against, so the defect also hid the adaptive search's
+own behaviour: both sides of the comparison were wrong in the same direction.
+
+The same-level exception is not a concession: if a pass exists at size L, the question "can L+1 be
+achieved" is answered by levels above L, which were already swept. A timeout on level L says
+nothing about L+1.
+
+**Cost.** A run containing any timeout now reports a gap where it used to report `OPTIMAL`. That is
+the correct report, and it moves work to whoever declared the timeout: raising the verification
+timeout or `attempts` is the way to close the level.
+
+**Test.** `tests/review_regression/test_rco_01_exact_optimum.py` judges the sweep against
+`tests/independent_oracle.py`, a table-driven oracle that never consults the optimizer. Judging the
+reference against itself cannot detect a defect shared by both sides.
+
+---
+
+## ADR-015 — The matching bound is computed over the selectable set, to a fixpoint
+
+**Decision.** `independent_set_upper_bound` first reduces the ids to a *selectable* set: ids not
+excluded, minus any id whose declared dependency is not itself selectable, repeated until nothing
+changes. Matching pairs are formed only inside that set. An excluded id and an id whose dependency
+is absent from the universe both drop out. If a `must_include` member is absent from the universe,
+the bound is 0.
+
+**Reason.** The bound is subtracted from, so any over-subtraction is a soundness defect: it
+certifies a value the true optimum can exceed. Two arithmetic errors did exactly that. Pairing a
+selectable PR with an already-unselectable one subtracted the unselectable PR twice, so a three-PR
+instance with one exclusion, one incompatibility and one dependency returned 0 while `{2}` was legal
+and the optimum was 1. Propagating broken dependencies in a single pass meant a blocked PR did not
+block its own dependents, and the result depended on the declaration order of the dependency list.
+
+These are arithmetic failures, not relaxation choices: a weak bound is acceptable and documented, a
+bound below an admissible selection is a false optimality claim.
+
+**Cost.** The fixpoint loop is `O(|dependencies|)` per pass and terminates because the selectable
+set only shrinks. The bound is slightly tighter on instances with dependency chains, which is safe:
+removing a PR that genuinely cannot be selected lowers the bound toward the optimum rather than
+below it.
+
+**Test.** `tests/test_bound_soundness.py` compares the bound against a brute-force optimum computed
+from a restatement of admissibility, over the counterexample the pack records in `COVERAGE.md`
+(RCO-14's additional finding), a dependency-chain ordering case, an absent-support case, and 60
+randomised relation sets.

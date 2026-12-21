@@ -170,24 +170,39 @@ def independent_set_upper_bound(ids: Sequence[str], relations: Relations) -> int
     """A sound upper bound on selectable PRs under the declared relations.
 
     ``|R| <= n - nu`` where ``nu`` is the size of a maximum matching in the incompatibility
-    graph; a greedy maximal matching is a valid lower bound on ``nu``, so the resulting bound
-    is valid (if weaker than the optimum). Exclusions, dependencies and groups subtract
-    further by construction: a PR that must be excluded, or whose dependency is excluded,
-    cannot be selected.
+    graph; a greedy maximal matching is a lower bound on ``nu``, so ``n - |matching|`` is a
+    valid upper bound (weaker than the optimum, never below it).
+
+    Both terms are computed over the *selectable* set ``S``, not over every id. A PR that must be
+    excluded is not in ``S``, and a PR whose dependency is not in ``S`` is not either: a
+    dependency on an absent or unselectable PR cannot be satisfied, so the dependent drops out.
+    Exclusions therefore cascade along dependency chains, and removing one PR can remove others.
+    Computing ``S`` to a fixpoint keeps the bound sound under that cascade.
+
+    Subtracting a matched pair is only valid for pairs *inside* ``S``. Pairing a selectable PR
+    with an already-unselectable one would subtract that PR twice and certify a bound below the
+    true optimum.
     """
-    candidates = [pr for pr in ids if pr not in relations.must_exclude]
+    present = set(ids)
+    if not relations.must_include <= present:
+        # An include that is not in the universe makes every subset inadmissible.
+        return 0
+    selectable = {pr for pr in ids if pr not in relations.must_exclude}
+    changed = True
+    while changed:
+        changed = False
+        for dependent, support in relations.dependencies:
+            if dependent in selectable and support not in selectable:
+                selectable.discard(dependent)
+                changed = True
+
     matched: set[str] = set()
     for left, right in relations.incompatible:
         if left in matched or right in matched:
             continue
-        if left in candidates and right in candidates:
+        if left in selectable and right in selectable:
             matched.update((left, right))
-    blocked = {pr for pr in candidates if pr in relations.must_exclude}
-    for dependent, support in relations.dependencies:
-        if support in relations.must_exclude:
-            blocked.add(dependent)
-    total = len(candidates) - len(blocked) - len(matched) // 2
-    return max(total, 0)
+    return max(len(selectable) - len(matched) // 2, 0)
 
 
 def unresolved_must_include(relations: Relations, ids: Sequence[str]) -> list[str]:
@@ -586,9 +601,14 @@ def exhaustive_search(
     """Reference optimiser: enumerate every admissible subset, cardinality descending.
 
     Deliberately simple and unused by the production path. Feasibility is not monotone, so a
-    failing subset never excludes its supersets: every size is enumerated. The first passing
-    candidate found is optimal because all larger sizes were already covered, and INFEASIBLE is
-    claimed only when the whole space produced conclusive failures.
+    failing subset never excludes its supersets: every size is enumerated.
+
+    A size is *closed* only when every admissible candidate on its level failed conclusively.
+    An inconclusive outcome (timeout, infrastructure failure, flaky, unresolved) leaves that size
+    open, so a pass found below it is a feasible incumbent whose upper bound is the largest open
+    size -- never OPTIMAL. An inconclusive candidate on the same level as the pass does not open
+    anything: that size is already achieved by the pass, and everything above it was closed
+    separately. INFEASIBLE is claimed only when the whole space produced conclusive failures.
 
     Under ``permutation`` ordering each subset contributes the orders allowed by
     ``max_permutations_per_subset`` and ``max_permutation_size``; the resulting optimality claim
@@ -613,6 +633,9 @@ def exhaustive_search(
         ),
     )
     inconclusive = False
+    #: Largest cardinality whose level contained an inconclusive candidate. While it stays above
+    #: the incumbent, a larger pass is still possible and no optimality claim is sound.
+    open_size = 0
     for size in range(n, 0, -1):
         level: list[tuple[str, ...]] = []
         for subset in itertools.combinations(canonical, size):
@@ -634,17 +657,35 @@ def exhaustive_search(
             if probe.passed:
                 result.incumbent = probe
                 result.lower_bound = size
-                result.upper_bound = size
-                result.status = Status.OPTIMAL
-                result.reason = f"exhaustive sweep found a passing candidate of size {size}"
-                result.bound = BoundAssessment(
-                    source=BoundSource.EXHAUSTIVE,
-                    value=size,
-                    detail="all larger cardinalities were excluded before this pass",
-                )
+                if open_size > size:
+                    # A larger cardinality was left unresolved, so a better selection may exist.
+                    result.upper_bound = open_size
+                    result.status = Status.FEASIBLE
+                    result.reason = (
+                        f"passing candidate of size {size}; cardinality {open_size} was left "
+                        "unresolved, so optimality is not proven"
+                    )
+                    result.bound = BoundAssessment(
+                        source=BoundSource.EXHAUSTIVE,
+                        value=open_size,
+                        detail=(
+                            f"cardinality {open_size} had an inconclusive candidate and stays "
+                            "open; smaller cardinalities were excluded"
+                        ),
+                    )
+                else:
+                    result.upper_bound = size
+                    result.status = Status.OPTIMAL
+                    result.reason = f"exhaustive sweep found a passing candidate of size {size}"
+                    result.bound = BoundAssessment(
+                        source=BoundSource.EXHAUSTIVE,
+                        value=size,
+                        detail="all larger cardinalities were excluded before this pass",
+                    )
                 return result
             if not probe.conclusive_failure:
                 inconclusive = True
+                open_size = max(open_size, size)
                 result.notes.append(
                     f"candidate {probe.candidate.ordered_ids} returned {probe.outcome}; "
                     "this is not evidence of infeasibility"
