@@ -337,3 +337,14 @@ instead of producing a verdict of unknown provenance.
 `PASS` and failure verdicts, budget and deadline shown not to change identity, secret values absent
 from the identity, legacy rows unreadable, and the resolver pinned once per verifier with the
 resolved reference appearing in the container argv.
+
+### A note on the first attempt at ADR-016
+
+The first version resolved a tag with `docker image inspect` alone and only ran locally, where the
+image was already present. CI has a Docker engine but an empty image store, so three container tests
+failed on a tag that `docker run` would have pulled without complaint. The resolver now inspects,
+pulls on absence, and inspects again, which is the behaviour the run itself has always had.
+
+The two container argv tests in `tests/test_runtime.py` were also reaching a daemon to answer a
+question about command-line flags. They now declare a pinned digest, which is the documented way to
+run without an engine.
