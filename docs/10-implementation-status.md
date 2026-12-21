@@ -55,7 +55,8 @@ Git integration is typed: `IntegrationStatus` is `OK`, `CONFLICT` or `ERROR`, an
 `MERGE_CONFLICT` is assigned only when `git diff --diff-filter=U` reports unmerged paths with
 the probe itself succeeding. A non-zero merge without unmerged entries (missing object,
 permission error, disk failure, rejected hook) is `ERROR` -> `INFRASTRUCTURE_FAILURE`, and the
-raw exit status and a bounded diagnostic are kept in `IntegrationResult.returncode`/`detail`.
+raw exit status and a bounded diagnostic are kept in `IntegrationResult.returncode`/`detail`,
+with the per-step status in `IntegrationState.returncode`.
 Subprocess signals (negative exit codes) are `INFRASTRUCTURE_FAILURE`. Reserved shell and engine
 statuses are classified without free-text matching: 126/127 on both backends, 125 only as a
 container-engine error (a local gate may return 125 as its own verdict), and 137/143 as
