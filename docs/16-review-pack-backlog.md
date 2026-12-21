@@ -8,6 +8,9 @@ records what parts of that pack were **verified by execution** rather than accep
 the existing milestone plan (`docs/08-roadmap.md`) was adjusted in response, and how the work is
 sequenced.
 
+The cross-cutting design demands the pack makes, extracted once instead of per issue, are in
+[`17-review-pack-design-principles.md`](17-review-pack-design-principles.md).
+
 The pack itself is not vendored here. Its layout:
 
 | Path | Contents |
