@@ -222,6 +222,9 @@ class IntegrationState:
     tree: str | None = None
     conflict_files: tuple[str, ...] = ()
     message: str = ""
+    #: Raw exit status of the ``git merge`` for a failed step, kept machine-readably so a reader
+    #: does not have to parse the message to tell an engine failure from a conflict.
+    returncode: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -233,6 +236,7 @@ class IntegrationState:
             "tree": self.tree,
             "conflict_files": list(self.conflict_files),
             "message": self.message,
+            "returncode": self.returncode,
         }
 
 
@@ -363,6 +367,7 @@ def integrate(
                 ok=False,
                 conflict_files=conflicts,
                 message=message[:2000],
+                returncode=merge.returncode,
             )
         )
         run_git(["merge", "--abort"], worktree, check=False)

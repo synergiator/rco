@@ -440,3 +440,34 @@ def test_a_failed_fresh_reverification_reports_its_classification(
     assert rc["outcome"] == str(Outcome.INFRASTRUCTURE_FAILURE)
     assert "OOM" in rc["detail"]
     assert report["exported_ref"] is None
+
+
+def test_the_raw_merge_exit_status_is_recorded_machine_readably(
+    repo_factory, tmp_path, monkeypatch
+):
+    """A reader must not have to parse the message to tell an engine failure from a conflict."""
+    repo = repo_factory(fixtures.build_all_compatible)
+    snapshot = git_ops.snapshot_local(repo.path)
+    real = git_ops.run_git
+
+    def fake(args, cwd, **kwargs):
+        if args[0] == "merge" and "--no-ff" in args:
+            return subprocess.CompletedProcess(args, 128, "", "fatal: bad object")
+        return real(args, cwd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "run_git", fake)
+    cfg = config()
+
+    with Store(tmp_path / "state.sqlite3") as store:
+        evaluator = CandidateEvaluator(
+            snapshot=snapshot,
+            config=cfg,
+            store=store,
+            verifier=Verifier(cfg),
+            work_root=tmp_path / "work",
+        )
+        result = evaluator(("1",))
+
+    assert result.outcome is Outcome.INFRASTRUCTURE_FAILURE
+    assert result.merge_states[-1]["returncode"] == 128
+    assert result.merge_states[-1]["conflict_files"] == []

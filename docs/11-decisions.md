@@ -456,7 +456,7 @@ pull fails and raises `BackendUnavailable`. That is the RCO-02 behaviour working
 pack test predates or conflicts with it. Our tests pin `image_digest`, which is the documented
 way to run without an engine.
 
-**Test.** `tests/test_failure_classification.py` (34 cases): real conflict conclusive with paths;
+**Test.** `tests/test_failure_classification.py` (35 cases): real conflict conclusive with paths;
 six non-conflict merge errors inconclusive; raw return code kept; exit 124 a test failure;
 negative return codes inconclusive; 125/126/127/137/143 classified with 125 backend-specific;
 137 detail states the OOM ambiguity; ordinary exit 1 and container exit 3 still conclusive;
