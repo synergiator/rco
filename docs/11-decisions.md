@@ -430,10 +430,11 @@ from something that proves nothing.
 chose 124 for itself is a failing test; changing the exit code was the only way to tell them
 apart, because a command is free to return any small number.
 
-**Exit 137 is ambiguous, and the report says so.** `--rm` removes the container, so
-`docker inspect .State.OOMKilled` cannot answer afterwards. OOM is one of several ways to be
-killed by SIGKILL. The outcome is `UNRESOLVED` with a detail stating that OOM and external kill
-are indistinguishable, rather than guessing OOM.
+**Exit 137 is ambiguous, and the report says so.** OOM is one of several ways to be killed by
+SIGKILL. On the container backend `--rm` removes the container, so `docker inspect
+.State.OOMKilled` cannot answer afterwards; on the local backend a host OOM-kill and an external
+kill look the same. The outcome is `UNRESOLVED` with a detail stating that OOM and external
+kill are indistinguishable, rather than guessing OOM.
 
 **Compatibility.**
 

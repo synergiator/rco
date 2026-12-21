@@ -59,7 +59,9 @@ raw exit status and a bounded diagnostic are kept in `IntegrationResult.returnco
 Subprocess signals (negative exit codes) are `INFRASTRUCTURE_FAILURE`. Reserved shell and engine
 statuses are classified without free-text matching: 126/127 on both backends, 125 only as a
 container-engine error (a local gate may return 125 as its own verdict), and 137/143 as
-`UNRESOLVED` because `--rm` removes the container and OOM cannot be confirmed afterwards.
+`UNRESOLVED` because a SIGKILL is not proof of OOM: on the container backend `--rm` removes
+the container so the engine's OOM flag cannot be read afterwards, and on the local backend a
+host OOM-kill and an external kill look the same.
 The fresh re-verification that gates the export uses the same attempt loop and the same
 classification, so a flaky gate is `FLAKY` in both places rather than passing the final check by
 luck.
