@@ -101,8 +101,16 @@ def test_container_backend_without_engine_is_rejected(tmp_path, monkeypatch):
 
 
 def test_container_command_disables_network_by_default(tmp_path):
+    # A pinned digest keeps this a pure argv assertion: no engine, no tag resolution.
     config_obj = RunConfig.model_validate(
-        {"verification": {"backend": "container", "image": "python:3.12-slim", "test": ["true"]}}
+        {
+            "verification": {
+                "backend": "container",
+                "image": "python:3.12-slim",
+                "image_digest": "sha256:" + "a" * 64,
+                "test": ["true"],
+            }
+        }
     )
     verifier = Verifier(config_obj, tmp_path)
     argv = verifier._container_argv(tmp_path / "wt", 1, "true")
@@ -116,7 +124,12 @@ def test_container_command_disables_network_by_default(tmp_path):
 def test_container_command_allows_network_when_declared(tmp_path):
     config_obj = RunConfig.model_validate(
         {
-            "verification": {"backend": "container", "image": "python:3.12-slim", "test": ["true"]},
+            "verification": {
+                "backend": "container",
+                "image": "python:3.12-slim",
+                "image_digest": "sha256:" + "a" * 64,
+                "test": ["true"],
+            },
             "resources": {"network": True},
         }
     )
