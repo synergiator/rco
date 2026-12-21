@@ -230,6 +230,13 @@ class Evaluation:
     result_sha: str | None = None
     detail: str = ""
     worktree: str | None = None
+    #: Under ``incremental``, the ordered prefix whose gates failed, and nothing more. The
+    #: ``candidate`` stays the order that was requested: a prefix failure is evidence about that
+    #: exact request, and naming the prefix as the candidate would let a verdict about (1,2,3) be
+    #: replayed as a verdict about (1,2).
+    failed_prefix: tuple[str, ...] = ()
+    #: Step index and gate detail of the failing prefix, when one failed.
+    failed_prefix_step: int | None = None
 
     @property
     def passed(self) -> bool:
@@ -252,4 +259,6 @@ class Evaluation:
             "result_sha": self.result_sha,
             "detail": self.detail,
             "worktree": self.worktree,
+            "failed_prefix": list(self.failed_prefix),
+            "failed_prefix_step": self.failed_prefix_step,
         }

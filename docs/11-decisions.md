@@ -348,3 +348,49 @@ pulls on absence, and inspects again, which is the behaviour the run itself has 
 The two container argv tests in `tests/test_runtime.py` were also reaching a daemon to answer a
 question about command-line flags. They now declare a pinned digest, which is the documented way to
 run without an engine.
+
+---
+
+## ADR-017 — A prefix failure is evidence about the requested order, and the candidate always says so
+
+**Decision.** Under the `incremental` policy, `Evaluation.candidate` is always the ordered candidate
+that was requested. A failing prefix is recorded separately as `failed_prefix` with
+`failed_prefix_step`, and the tree and commit reported with the failure are the *prefix's*, not the
+full integration's. `checked_evaluator` enforces the contract at both search entry points: an
+evaluator that returns a different candidate than requested raises, rather than contributing
+evidence.
+
+**Reason.** The evaluator returned the prefix as `Evaluation.candidate` while the cache key was
+built from the full requested order. Reproduced: request `(1,2,3)` with the prefix `(1,2)` failing
+returned `candidate == ('1','2')`, so a verdict about `(1,2,3)` was stored and replayed as a verdict
+about `(1,2)`.
+
+That substitution is unsound in the direction that matters. The search records observations and
+derives no-goods from them, and a no-good scoped to `(1,2)` asserts something about a set that was
+never evaluated with that scope. The final integration's tree was reported alongside a verdict about
+a prefix, so the result identity and the result were describing different states. `docs/06` already
+required the exact requested order and the failing step to be distinguishable.
+
+**Cost.** A prefix failure now reports the prefix's commit rather than the full integration head,
+which changes what `result_sha` means for that case. `failed_prefix` is additional, so a consumer
+reading only `candidate` gets the requested order and the substituted one is gone.
+
+**Two structural fixes came with it**, both because the same mistake was available again:
+
+- The evaluator wrapper rebuilt `Evaluation` by naming its fields, in three places. `dataclasses.replace`
+  is used instead, so a field added later cannot vanish on the cache or fresh path. The wrapper test
+  enumerates `Evaluation`'s fields and fails if any does not survive.
+- `evaluation_from_dict` also named fields; it now carries `failed_prefix` and `failed_prefix_step`,
+  defaulting to `()` and `None` for records written before they existed. An old record made no prefix
+  claim, and `()` says exactly that.
+
+There are two search entry points, not one. The first attempt at the guard sat inside the adaptive
+closure only, and the exact sweep accepted a bogus verdict; moving it to `parallel_prefetch` left
+the adaptive path unguarded. Each time the other path still passed. The wrapper is now applied to
+the `evaluate` argument at the top of both `exhaustive_search` and `adaptive_search`, and the tests
+assert the raise in both modes.
+
+**Test.** `tests/test_prefix_identity.py` (10 cases): requested identity preserved, prefix tree
+verified as the failing step's tree (`gamma` absent from it), cache and SQLite round-trip, no prefix
+recorded on success, a different order of the same set getting its own key, and a mismatched
+evaluator raising in exact and budgeted mode.

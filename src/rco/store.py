@@ -281,4 +281,8 @@ def evaluation_from_dict(payload: dict[str, Any]) -> Evaluation:
         result_sha=payload.get("result_sha"),
         detail=payload.get("detail", ""),
         worktree=payload.get("worktree"),
+        # Absent in records written before the field existed: an old record made no prefix claim,
+        # and ``()`` says exactly that rather than inventing one.
+        failed_prefix=tuple(payload.get("failed_prefix") or ()),
+        failed_prefix_step=payload.get("failed_prefix_step"),
     )

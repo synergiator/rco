@@ -39,7 +39,10 @@ under both policies.
 
 **`incremental` policy** verifies every prefix in addition to the final state. The prefix
 worktrees are created from each intermediate commit, so the policy is enforced on the real
-history, not on a re-simulation.
+history, not on a re-simulation. When a prefix fails, `Evaluation.candidate` stays the *requested*
+order and the failing prefix is recorded separately as `failed_prefix` with its step, tree and
+commit; the evidence is scoped to the request, never to the shorter prefix
+([`11-decisions.md`](11-decisions.md) ADR-017).
 
 **Outcome classification.** Setup failures are `INFRASTRUCTURE_FAILURE`; build and test
 failures are distinct; exit 124 is `TIMEOUT`; differing outcomes across `verification.attempts`
