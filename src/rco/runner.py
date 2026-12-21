@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -86,36 +86,19 @@ class CandidateEvaluator:
         key = self.key_for(candidate)
         cached = self.store.get_evaluation(key) if self.evidence_reusable else None
         if cached is not None:
-            replacement = Evaluation(
-                candidate=cached.candidate,
-                outcome=cached.outcome,
-                duration_ms=0,
-                from_cache=True,
-                attempt=cached.attempt,
-                merge_states=cached.merge_states,
-                steps=cached.steps,
-                tree_sha=cached.tree_sha,
-                result_sha=cached.result_sha,
-                detail=cached.detail,
-            )
+            # ``replace`` rather than a field list: a verdict that is rebuilt by naming its fields
+            # loses every field the rebuild does not mention, and a new field would vanish here
+            # silently. Only what the wrapper actually changes is overridden.
+            replacement = replace(cached, duration_ms=0, from_cache=True)
             self.stats.cache_hits += 1
             return replacement
 
         self.stats.evaluations += 1
         started = time.monotonic()
-        evaluation = self._evaluate_fresh(candidate)
-        evaluation = Evaluation(
-            candidate=evaluation.candidate,
-            outcome=evaluation.outcome,
+        evaluation = replace(
+            self._evaluate_fresh(candidate),
             duration_ms=int((time.monotonic() - started) * 1000),
             from_cache=False,
-            attempt=evaluation.attempt,
-            merge_states=evaluation.merge_states,
-            steps=evaluation.steps,
-            tree_sha=evaluation.tree_sha,
-            result_sha=evaluation.result_sha,
-            detail=evaluation.detail,
-            worktree=evaluation.worktree,
         )
         self.stats.durations_ms.append(evaluation.duration_ms)
         if evaluation.outcome is Outcome.PASS or evaluation.conclusive_failure:
@@ -198,19 +181,24 @@ class CandidateEvaluator:
                     git_ops.remove_worktree(self.repo, prefix_worktree)
                 self.stats.test_executions += len(gate.steps)
                 if gate.outcome is not Outcome.PASS:
+                    # The candidate stays the requested order; the failing prefix is separate
+                    # evidence with its own tree, so nothing downstream thinks (1,2) was asked
+                    # about when (1,2,3) was.
                     return Evaluation(
-                        candidate=Candidate(tuple(prefix_ids)),
+                        candidate=Candidate(candidate),
                         outcome=gate.outcome,
                         duration_ms=gate.duration_ms,
                         attempt=attempt,
                         merge_states=merge_states,
                         steps=gate.steps,
-                        tree_sha=integration.tree_sha,
-                        result_sha=integration.head_sha,
+                        tree_sha=state.tree,
+                        result_sha=state.commit,
                         detail=(
-                            f"incremental policy: prefix at step {state.step} failed: "
-                            f"{gate.detail}"
+                            f"incremental policy: prefix {tuple(prefix_ids)} at step "
+                            f"{state.step} failed: {gate.detail}"
                         ),
+                        failed_prefix=tuple(prefix_ids),
+                        failed_prefix_step=state.step,
                     )
 
         gate = self.verifier.verify(worktree)

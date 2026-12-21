@@ -585,8 +585,33 @@ def parallel_prefetch(
     if not selected:
         return []
     if batch is None or len(selected) == 1:
-        return [evaluate(item) for item in selected]
-    return batch(selected)
+        evaluated = [evaluate(item) for item in selected]
+    else:
+        evaluated = batch(selected)
+    return [
+        _require_requested_identity(requested, evaluation)
+        for requested, evaluation in zip(selected, evaluated, strict=True)
+    ]
+
+
+def _require_requested_identity(
+    requested: tuple[str, ...], evaluation: Evaluation
+) -> Evaluation:
+    """Enforce the evaluator contract: the verdict describes the order that was asked about.
+
+    A substituted candidate -- a failing prefix, a stale cache entry, a buggy oracle -- would
+    otherwise be recorded as evidence about an order nobody evaluated, and the no-good derivation
+    would certify a constraint that was never tested. A mismatch is an internal error, never
+    evidence, so it raises rather than degrading to UNKNOWN: silently continuing would hide the
+    bug behind a plausible-looking result.
+    """
+    returned = tuple(evaluation.candidate.ordered_ids)
+    if returned != tuple(requested):
+        raise RuntimeError(
+            "evaluator returned a different candidate than requested: "
+            f"requested {tuple(requested)}, got {returned}"
+        )
+    return evaluation
 
 
 def exhaustive_search(
@@ -911,13 +936,13 @@ def adaptive_search(
             result.replayed += 1
         else:
             evaluation = inner_evaluate(order)
-        calls.append(
-            (tuple(evaluation.candidate.ordered_ids), evaluation.outcome, evaluation.from_cache)
-        )
-        evaluated_sets.add(frozenset(evaluation.candidate.ordered_ids))
+        # Identity is enforced at the ``parallel_prefetch`` boundary, which every search path
+        # funnels through, so the order recorded here is the order that was asked about.
+        calls.append((tuple(order), evaluation.outcome, evaluation.from_cache))
+        evaluated_sets.add(frozenset(order))
         observations.append(
             FailureObservation(
-                ordered_ids=tuple(evaluation.candidate.ordered_ids),
+                ordered_ids=tuple(order),
                 conclusive=evaluation.conclusive_failure,
             )
         )

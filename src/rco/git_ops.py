@@ -301,6 +301,11 @@ def integrate(
         )
         commit = run_git(["rev-parse", "HEAD"], worktree, check=False)
         if merge.returncode == 0:
+            # Record the intermediate tree too: a prefix failure is reported against *that* tree,
+            # and recomputing it later would mean trusting a commit that may have been reparented.
+            step_tree = run_git(
+                ["rev-parse", f"{commit.stdout.strip()}^{{tree}}"], worktree, check=False
+            )
             states.append(
                 IntegrationState(
                     step=index,
@@ -308,6 +313,7 @@ def integrate(
                     head_sha=head_sha,
                     ok=True,
                     commit=commit.stdout.strip(),
+                    tree=step_tree.stdout.strip() if step_tree.returncode == 0 else None,
                 )
             )
             continue
