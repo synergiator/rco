@@ -271,24 +271,13 @@ def test_exit_137_records_that_oom_cannot_be_confirmed(tmp_path, monkeypatch):
     assert "OOM" in result.detail and "indistinguishable" in result.detail
 
 
-def test_ordinary_container_test_failure_is_still_conclusive(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stderr", ["3 failed", "looks fine", ""])
+def test_ordinary_container_test_failure_is_still_conclusive(tmp_path, monkeypatch, stderr):
+    """An exit the engine does not reserve is the gate's own verdict, whatever stderr says."""
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 3, "", "3 failed"),
-    )
-    result = Verifier(container_config()).verify(tmp_path)
-    assert result.outcome is Outcome.TEST_FAILURE
-
-
-def test_ordinary_container_test_failure_with_benign_stderr_stays_conclusive(
-    tmp_path, monkeypatch
-):
-    """A real exit 3 with benign stderr is the gate's own verdict."""
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 3, "", "looks fine"),
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 3, "", stderr),
     )
     result = Verifier(container_config()).verify(tmp_path)
     assert result.outcome is Outcome.TEST_FAILURE
