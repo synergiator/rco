@@ -47,6 +47,16 @@ attempts is `FLAKY`. Only `MERGE_CONFLICT`, `BUILD_FAILURE` and `TEST_FAILURE` m
 proof. The fresh re-verification that gates the export uses the same attempt loop, so a flaky
 gate is `FLAKY` in both places rather than passing the final check by luck.
 
+**Evidence identity.** A stored verdict is keyed on the whole verification contract -- snapshot,
+ordered candidate, ordering policy, verification policy, backend, gate commands, effective
+environment, attempts, timeout, CPU and memory limits, network, image identity and the evidence
+schema version -- while the search budget and deadline are excluded, because a resume exists to
+raise them. Secret-named environment values enter the identity as a hash. A container backend
+without a pinned digest records `reusable: false` and persists nothing, and an unresolvable tag
+stops the run instead of producing a verdict of unknown provenance. The resolved digest is fixed
+once per verifier and is what executes, so a tag cannot resolve differently between two steps of
+one candidate ([`11-decisions.md`](11-decisions.md) ADR-016).
+
 **Bounds.** The certified upper bound comes from the declared relations: greedy matching in the
 incompatibility graph plus must-exclude and dependency propagation. It is sound and deliberately
 weak — a CP-SAT model replaces it in milestone 2. `OPTIMAL` is reported only when a verified

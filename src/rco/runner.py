@@ -70,11 +70,21 @@ class CandidateEvaluator:
             environment_digest=self.config.environment_digest(),
         )
 
+    @property
+    def evidence_reusable(self) -> bool:
+        """Whether persisted verdicts may be read at all under this configuration.
+
+        An unpinned container image is a mutable reference. The cache key still derives from it,
+        so two runs of the same tag collide -- and inheriting a verdict about a different image is
+        worse than re-verifying. Reuse is refused; the run re-executes and the report says why.
+        """
+        return self.config.backend_pinned_image()
+
     # -- evaluation -------------------------------------------------------------------
 
     def __call__(self, candidate: tuple[str, ...]) -> Evaluation:
         key = self.key_for(candidate)
-        cached = self.store.get_evaluation(key)
+        cached = self.store.get_evaluation(key) if self.evidence_reusable else None
         if cached is not None:
             replacement = Evaluation(
                 candidate=cached.candidate,
@@ -334,6 +344,9 @@ def build_report(
                 "build": config.verification.build,
                 "test": config.verification.test,
             },
+            # The full contract a stored verdict must match, with secret values hashed. Publishing
+            # it makes "why did this not hit the cache" answerable from the report alone.
+            "evidence": config.evidence_identity(),
         },
         "base_verification": {
             "outcome": str(base_evaluation.outcome),

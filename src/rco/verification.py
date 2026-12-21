@@ -36,6 +36,51 @@ def backend_available(config: VerificationConfig) -> bool:
     return False
 
 
+def resolve_image_digest(image: str) -> str:
+    """Resolve a container tag to an immutable ``image@sha256:`` reference.
+
+    Raises :class:`BackendUnavailable` when no engine can answer. Resolution failure is not a
+    candidate failure and must not be treated as one: verifying something whose identity is
+    unknown is exactly what the evidence schema exists to prevent.
+    """
+    engine = shutil.which("docker") or shutil.which("podman")
+    if not engine:
+        raise BackendUnavailable(
+            f"cannot resolve image {image!r}: no docker or podman on PATH; pin "
+            "verification.image_digest to run without an engine"
+        )
+    completed = subprocess.run(
+        [engine, "image", "inspect", "--format", "{{index .RepoDigests 0}}", image],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    reference = (completed.stdout or "").strip()
+    if completed.returncode != 0 or "@sha256:" not in reference:
+        raise BackendUnavailable(
+            f"cannot resolve image {image!r} to a digest: "
+            f"{(completed.stderr or 'no RepoDigests entry').strip()[:200]}; pin "
+            "verification.image_digest to run without an engine"
+        )
+    return reference
+
+
+def normalise_image_reference(image: str | None, image_digest: str | None) -> str:
+    """The immutable reference to execute and to record.
+
+    Accepts a digest given either as a bare ``sha256:...`` value or as a full
+    ``repo@sha256:...`` reference, and pairs a bare digest with the declared image name. A tag
+    without a digest is returned unchanged; callers that need identity resolve it first.
+    """
+    if not image_digest:
+        return image or ""
+    if "@" in image_digest:
+        return image_digest
+    repository = (image or "").split(":")[0]
+    return f"{repository}@{image_digest}" if repository else image_digest
+
+
 @dataclass(frozen=True, slots=True)
 class GateResult:
     outcome: Outcome
@@ -83,6 +128,27 @@ class Verifier:
             )
         if self.verification.backend.value == "container" and not self.verification.image:
             raise BackendUnavailable("container backend requires verification.image")
+        self._resolved_image: str | None = None
+
+    @property
+    def resolved_image(self) -> str:
+        """The immutable reference this verifier executes under.
+
+        Resolved once per verifier: a mutable tag resolved per step could put two steps of one
+        candidate in two different images, and an identity recorded against a tag could later
+        replay a verdict produced by a different image.
+        """
+        if self._resolved_image is None:
+            if self.verification.image_digest:
+                self._resolved_image = normalise_image_reference(
+                    self.verification.image, self.verification.image_digest
+                )
+            elif self.verification.image:
+                resolved = resolve_image_digest(self.verification.image)
+                self._resolved_image = normalise_image_reference(self.verification.image, resolved)
+            else:  # pragma: no cover - the constructor rejects this for the container backend
+                self._resolved_image = ""
+        return self._resolved_image
 
     # -- public API -------------------------------------------------------------------
 
@@ -206,7 +272,7 @@ class Verifier:
     def _container_argv(self, worktree: Path, index: int, command: str) -> list[str]:
         engine = shutil.which("docker") or shutil.which("podman") or "docker"
         resources = self.config.resources
-        image = self.verification.image_digest or self.verification.image or ""
+        image = self.resolved_image
         argv = [
             engine,
             "run",

@@ -19,6 +19,27 @@ from rco.models import digest
 
 CONFIG_VERSION = 1
 
+#: Version of the persisted-evidence schema. Bumping it invalidates every record written under an
+#: older version, because the meaning of a stored verdict changed and old records must not be
+#: reinterpreted under new semantics.
+EVIDENCE_SCHEMA_VERSION = 2
+
+#: Environment variables whose *values* are never persisted. Their presence is part of identity
+#: (a contract that reads a different token store is a different contract); the value is hashed so
+#: two different secrets still produce different identities.
+SECRET_ENV_MARKERS = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "API_KEY",
+    "AUTH",
+    "COOKIE",
+    "SESSION",
+)
+
 
 class VerificationPolicy(StrEnum):
     """Which integration states must pass the gates."""
@@ -223,20 +244,76 @@ class RunConfig(BaseModel):
         return digest(payload)
 
     def environment_digest(self) -> str:
-        """Identity of the verification environment, separate from the search config."""
+        """Identity of the verification environment, separate from the search config.
+
+        Retained as the single-value form so existing callers and stored keys keep working; it is
+        the digest of :meth:`evidence_identity`, which is the readable record.
+        """
+        return digest(self.evidence_identity())
+
+    def evidence_identity(self) -> dict[str, Any]:
+        """The full contract a stored verdict was produced under.
+
+        A cached verdict answers "under exactly this contract, what happened to this candidate?".
+        Every input that can change the answer belongs here. The search budget and deadline do
+        not: they decide how far a search runs, not what one verification means, and a resume
+        exists to raise them.
+
+        ``reusable`` says whether persistent reuse is permitted at all. An unpinned container
+        image is a mutable reference: the tag may resolve to a different image tomorrow, so the
+        identity is recorded but cannot vouch for a replay. Refusing reuse is the conservative
+        answer; resolving the tag to a digest needs an engine and is done by the verifier.
+        """
         verification = self.verification
-        return digest(
-            {
-                "backend": str(verification.backend),
-                "image": verification.image,
-                "image_digest": verification.image_digest,
-                "setup": verification.setup,
-                "build": verification.build,
-                "test": verification.test,
-                "env": verification.env,
+        image_pinned = self.backend_pinned_image()
+        return {
+            "schema_version": EVIDENCE_SCHEMA_VERSION,
+            "backend": str(verification.backend),
+            "image": verification.image,
+            "image_digest": verification.image_digest,
+            "setup": list(verification.setup),
+            "build": list(verification.build),
+            "test": list(verification.test),
+            "attempts": verification.attempts,
+            "timeout_seconds": verification.timeout_seconds,
+            "policy": str(verification.policy),
+            # Hashed, not raw: identity must distinguish two contracts without persisting secrets.
+            "env": self._env_identity(verification.env),
+            "resources": {
+                "cpu_per_worker": self.resources.cpu_per_worker,
+                "memory_mb_per_worker": self.resources.memory_mb_per_worker,
                 "network": self.resources.network,
-            }
-        )
+            },
+            "reusable": image_pinned,
+        }
+
+    def backend_pinned_image(self) -> bool:
+        """Whether the backend's mutable references are all pinned.
+
+        A local backend has no image, so it is pinned by construction. A container backend needs
+        an explicit digest; the tag alone is not an identity.
+        """
+        if self.verification.backend is not Backend.CONTAINER:
+            return True
+        return bool(self.verification.image_digest)
+
+    @staticmethod
+    def _env_identity(env: dict[str, str]) -> dict[str, str]:
+        """Environment as part of identity, with secret values replaced by a digest.
+
+        Two runs that see different secrets are different contracts, so the value must affect the
+        identity. It must not appear in the identity, because identities are written to reports
+        and to the store.
+        """
+        recorded: dict[str, str] = {}
+        for key in sorted(env):
+            value = env[key]
+            upper = key.upper()
+            if any(marker in upper for marker in SECRET_ENV_MARKERS):
+                recorded[key] = "sha256:" + digest(value)
+            else:
+                recorded[key] = value
+        return recorded
 
 
 KNOWN_TOP_LEVEL = {"version", "repository", "verification", "optimization", "resources"}

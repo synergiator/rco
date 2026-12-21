@@ -299,3 +299,41 @@ below it.
 from a restatement of admissibility, over the counterexample the pack records in `COVERAGE.md`
 (RCO-14's additional finding), a dependency-chain ordering case, an absent-support case, and 60
 randomised relation sets.
+
+---
+
+## ADR-016 — Evidence identity is the whole verification contract, and an unpinned image is not reusable
+
+**Decision.** A stored verdict is keyed on the complete contract that can change it: snapshot,
+ordered candidate, ordering policy, verification policy, backend, gate commands, effective
+environment, `attempts`, `timeout_seconds`, CPU and memory limits, network, image identity, and an
+`EVIDENCE_SCHEMA_VERSION`. The search budget and the search deadline are excluded. Secret-named
+environment variables appear in identity only as a hash of their value. A container backend without
+a pinned digest is recorded as `reusable: false` and persists no verdict.
+
+**Reason.** The digest omitted `attempts`, timeout and the resource limits, so a run with flaky
+retries enabled and one without shared a cache key, and one with four CPUs shared a key with one
+limited to half a CPU. `docs/06-runtime-state.md` had already required the full contract, and the
+omissions were invisible because nothing compared two contracts field by field.
+
+Three consequences follow, and each is a decision rather than an implementation detail:
+
+- **Budget is not contract.** A resume exists to raise the budget, so a budget in the identity would
+  make "run 12, then continue to 24" fail to find its own checkpoint. This is the same argument as
+  ADR-013, applied to the evidence key rather than only the resume key.
+- **A mutable tag cannot support reuse.** Two runs of `image:tag` produce the same key by
+  construction, and inheriting a verdict about a different image is worse than re-verifying. The
+  identity records the situation; refusing the read is what makes it safe.
+- **A schema bump invalidates.** Rows written before the version column existed are stamped 0, which
+  no read accepts. They are retained rather than deleted, so an auditor can see that a database
+  predates the current contract.
+
+**Cost.** More cache misses: a changed timeout or a changed memory limit now re-verifies. That is the
+point — those inputs change what a verdict means. A container backend additionally needs either a
+pinned `image_digest` or a working engine at run time, because an unresolved tag stops the run
+instead of producing a verdict of unknown provenance.
+
+**Test.** `tests/test_evidence_identity.py` (32 cases): each contract element parametrised over both
+`PASS` and failure verdicts, budget and deadline shown not to change identity, secret values absent
+from the identity, legacy rows unreadable, and the resolver pinned once per verifier with the
+resolved reference appearing in the container argv.

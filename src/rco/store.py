@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
     candidate_key    TEXT NOT NULL,
     outcome          TEXT NOT NULL,
     conclusive       INTEGER NOT NULL,
+    evidence_schema_version INTEGER NOT NULL,
     payload          TEXT NOT NULL,
     created_at       TEXT NOT NULL
 );
@@ -100,6 +101,24 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         with self._lock, self._conn:
             self._conn.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Bring an existing database up to the current evidence schema.
+
+        A database created before the schema-version column existed holds verdicts whose contract
+        is unknown. They are stamped with version 0, which no read accepts, so they are ignored
+        and re-computed rather than decoded under today's semantics.
+        """
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(evaluations)").fetchall()
+        }
+        if "evidence_schema_version" not in columns:
+            self._conn.execute(
+                "ALTER TABLE evaluations ADD COLUMN evidence_schema_version INTEGER NOT NULL "
+                "DEFAULT 0"
+            )
 
     # -- snapshots --------------------------------------------------------------------
 
@@ -128,11 +147,16 @@ class Store:
     # -- evaluations ------------------------------------------------------------------
 
     def get_evaluation(self, cache: str) -> Evaluation | None:
+        from rco.config import EVIDENCE_SCHEMA_VERSION
+
         with self._lock:
             row = self._conn.execute(
-                "SELECT payload FROM evaluations WHERE cache_key = ?", (cache,)
+                "SELECT payload, evidence_schema_version FROM evaluations WHERE cache_key = ?",
+                (cache,),
             ).fetchone()
         if not row:
+            return None
+        if row["evidence_schema_version"] != EVIDENCE_SCHEMA_VERSION:
             return None
         payload = json.loads(row["payload"])
         return evaluation_from_dict(payload)
@@ -140,17 +164,20 @@ class Store:
     def put_evaluation(
         self, cache: str, snapshot_digest: str, evaluation: Evaluation
     ) -> None:
+        from rco.config import EVIDENCE_SCHEMA_VERSION
+
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT OR REPLACE INTO evaluations (cache_key, snapshot_digest, "
-                "candidate_key, outcome, conclusive, payload, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+                "candidate_key, outcome, conclusive, evidence_schema_version, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
                 (
                     cache,
                     snapshot_digest,
                     evaluation.candidate.key(),
                     str(evaluation.outcome),
                     1 if evaluation.conclusive_failure or evaluation.passed else 0,
+                    EVIDENCE_SCHEMA_VERSION,
                     json.dumps(evaluation.to_dict()),
                 ),
             )
