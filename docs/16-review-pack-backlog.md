@@ -16,7 +16,7 @@ The pack itself is not vendored here. Its layout:
 | `COVERAGE.md` | per-issue assertion inventory and outstanding work, plus one separately discovered defect |
 | `RCO-00-tracking-issue.md` | priorities, dependency DAG, topological waves, global acceptance gates |
 | `rco-review-issues.zip` | the 23 issue definitions |
-| `rco-regression-pack.zip` | `tests/review_regression/` (166 cases) and `future_contracts/` (benchmark contracts) |
+| `rco-regression-pack.zip` | `tests/review_regression/` (166 cases), `future_contracts/` (the benchmark seam and its 17 contract cases), and `BENCHMARK_CONTRACT.md` |
 
 ## What was verified, and how
 
@@ -32,9 +32,21 @@ uv run pytest -q <pack>/tests/review_regression --ignore=<pack>/tests/review_reg
 83 failed, 66 passed
 ```
 
-166 cases collect. A first check confirmed the red cases fail for their **stated invariant** rather
-than on import: `test_rco_01_exact.py` fails at `assert result.upper_bound >= 5` with
-`result.upper_bound == 4` and `status=OPTIMAL`, which is the defect the issue describes.
+149 cases collect outside the contract directory. A first check confirmed the red cases fail for
+their **stated invariant** rather than on import: `test_rco_01_exact.py` fails at
+`assert result.upper_bound >= 5` with `result.upper_bound == 4` and `status=OPTIMAL`, which is the
+defect the issue describes.
+
+The benchmark contracts are counted separately, because their failure mode is different:
+
+```
+uv run pytest -q <pack>/tests/review_regression/future_contracts
+17 failed
+```
+
+All 17 fail on `ModuleNotFoundError: No module named 'rco.benchmarks'`. That is a missing seam, not a
+violated invariant, so these cannot establish any benchmark defect — only the shape the seam must
+take. Together the pack is 166 cases: 149 existing-interface cases plus 17 contract cases.
 
 Failing cases per issue (only non-zero entries):
 
@@ -128,9 +140,39 @@ a gap in the plan.
 ### M3 — the harness must be independent before any adapter
 
 `RCO-20` (an offline deterministic synthetic harness carrying its own ground truth, never the search
-under test) is a mandatory prerequisite; `RCO-21`, `RCO-22` and `RCO-23` are adapters behind it. The
-pack supplies benchmark *contracts* only (`future_contracts/`, 17 cases) because the seam
-`rco.benchmarks.api.run_manifest(manifest, output_dir=...)` does not exist in this repository.
+under test) is a mandatory prerequisite; `RCO-21`, `RCO-22` and `RCO-23` are adapters behind it.
+
+The pack's benchmark material is a **contract, not prose**. `BENCHMARK_CONTRACT.md` specifies the
+seam and says RCO-20 must establish it:
+
+```
+rco.benchmarks.api.run_manifest(manifest: dict, *, output_dir: Path) -> dict
+rco.benchmarks.api.score_frozen(witness_path: Path, truth: dict)
+```
+
+The 17 cases in `future_contracts/` encode it and are red for a different reason from the rest of the
+pack: all 17 fail on `ModuleNotFoundError: No module named 'rco.benchmarks'`, a missing seam rather
+than a violated invariant. The binding specifics — now carried in the `design` field of `RCO-20`
+through `RCO-23` rather than only in this document — are:
+
+- **Validation precedes execution.** Manifest version, offline mode, fixture checksum, licence,
+  pinned revision and declared policy are checked before anything runs, and a failure raises rather
+  than falling through to a run.
+- **`verification_outcome` and `status` are separate fields.** `UNSUPPORTED` is not `PASS`, and a case
+  with no gates is unsupported rather than vacuously green — the same defect class as `RCO-10`.
+- **The scorer is the proof mechanism.** `score_frozen` validates a frozen witness against an
+  independent passing-order truth table and rejects false optimality, so every `oracle_optimum` must
+  satisfy `lower_bound <= oracle_optimum <= upper_bound` and `OPTIMAL` must imply equality.
+- **`oracle_gap_percent` is null when `oracle_optimum` is 0**, not a division result.
+- **Blind-track leakage is checked by bytes.** No file under the exposed `public_input_path` may
+  contain the hidden marker, `optimal_ids` or `hidden_gates`, and the witness is frozen before
+  scoring. The byte check is necessary and is not a sandbox proof — process isolation is `RCO-08`.
+- **Classify by executing, never by metadata.** A case's expected result is never inferred from its
+  `id` or its `derived` flag; `RCO-22` runs the order and classifies the outcome.
+- **Immutable identities only.** `RCO-23` rejects a branch name, an absent SHA and a mutable image
+  tag, and a replay must leave `refs/heads` byte-identical.
+- **Determinism covers logical fields only.** Identical manifests produce identical case rows;
+  timing may vary; a warm run reports `cache_hits > 0` while agreeing with the cold run logically.
 
 Definition of done amended: an adapter whose upstream artifact, licence or protocol cannot be
 verified reports an explicit blocked status with a reproducible next step. It may not substitute a
@@ -181,6 +223,6 @@ every issue:
 
 ## Ordering constraint this backlog imposes on the pack's own tests
 
-The pack cannot be copied wholesale into `tests/` on the strength of its green subset: 83 of its 166
-cases are red by design. Bringing them in means one module at a time, alongside the issue that turns
-it green.
+The pack cannot be copied wholesale into `tests/` on the strength of its green subset: 83 of the 149
+existing-interface cases are red by design, and all 17 contract cases are red until the benchmark
+seam exists. Bringing them in means one module at a time, alongside the issue that turns it green.
