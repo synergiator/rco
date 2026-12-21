@@ -356,8 +356,9 @@ run without an engine.
 **Decision.** Under the `incremental` policy, `Evaluation.candidate` is always the ordered candidate
 that was requested. A failing prefix is recorded separately as `failed_prefix` with
 `failed_prefix_step`, and the tree and commit reported with the failure are the *prefix's*, not the
-full integration's. `parallel_prefetch` enforces the contract: an evaluator that returns a different
-candidate than requested raises, rather than contributing evidence.
+full integration's. `checked_evaluator` enforces the contract at both search entry points: an
+evaluator that returns a different candidate than requested raises, rather than contributing
+evidence.
 
 **Reason.** The evaluator returned the prefix as `Evaluation.candidate` while the cache key was
 built from the full requested order. Reproduced: request `(1,2,3)` with the prefix `(1,2)` failing
@@ -383,7 +384,13 @@ reading only `candidate` gets the requested order and the substituted one is gon
   defaulting to `()` and `None` for records written before they existed. An old record made no prefix
   claim, and `()` says exactly that.
 
-**Test.** `tests/test_prefix_identity.py` (9 cases): requested identity preserved, prefix tree
-verified as the failing step's tree (`pr3` absent from it), cache and SQLite round-trip, no prefix
+There are two search entry points, not one. The first attempt at the guard sat inside the adaptive
+closure only, and the exact sweep accepted a bogus verdict; moving it to `parallel_prefetch` left
+the adaptive path unguarded. Each time the other path still passed. The wrapper is now applied to
+the `evaluate` argument at the top of both `exhaustive_search` and `adaptive_search`, and the tests
+assert the raise in both modes.
+
+**Test.** `tests/test_prefix_identity.py` (10 cases): requested identity preserved, prefix tree
+verified as the failing step's tree (`gamma` absent from it), cache and SQLite round-trip, no prefix
 recorded on success, a different order of the same set getting its own key, and a mismatched
-evaluator raising.
+evaluator raising in exact and budgeted mode.

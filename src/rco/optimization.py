@@ -585,33 +585,34 @@ def parallel_prefetch(
     if not selected:
         return []
     if batch is None or len(selected) == 1:
-        evaluated = [evaluate(item) for item in selected]
-    else:
-        evaluated = batch(selected)
-    return [
-        _require_requested_identity(requested, evaluation)
-        for requested, evaluation in zip(selected, evaluated, strict=True)
-    ]
+        return [evaluate(item) for item in selected]
+    return batch(selected)
 
 
-def _require_requested_identity(
-    requested: tuple[str, ...], evaluation: Evaluation
-) -> Evaluation:
-    """Enforce the evaluator contract: the verdict describes the order that was asked about.
+def checked_evaluator(evaluate: Evaluator) -> Evaluator:
+    """Wrap an evaluator so a substituted verdict can never become evidence.
 
-    A substituted candidate -- a failing prefix, a stale cache entry, a buggy oracle -- would
-    otherwise be recorded as evidence about an order nobody evaluated, and the no-good derivation
-    would certify a constraint that was never tested. A mismatch is an internal error, never
-    evidence, so it raises rather than degrading to UNKNOWN: silently continuing would hide the
-    bug behind a plausible-looking result.
+    There are two search funnels -- ``parallel_prefetch`` for the exact sweep and the closure in
+    ``adaptive_search`` -- so the contract is enforced by wrapping at both entry points rather than
+    at any one call site inside them.
+
+    A substituted candidate (a failing prefix, a stale cache entry, a buggy oracle) would otherwise
+    be recorded as evidence about an order nobody evaluated, and a no-good would certify a
+    constraint that was never tested. A mismatch is an internal error and raises: degrading it to
+    UNKNOWN would hide the bug behind a plausible-looking result.
     """
-    returned = tuple(evaluation.candidate.ordered_ids)
-    if returned != tuple(requested):
-        raise RuntimeError(
-            "evaluator returned a different candidate than requested: "
-            f"requested {tuple(requested)}, got {returned}"
-        )
-    return evaluation
+
+    def checked(order: tuple[str, ...]) -> Evaluation:
+        evaluation = evaluate(order)
+        returned = tuple(evaluation.candidate.ordered_ids)
+        if returned != tuple(order):
+            raise RuntimeError(
+                "evaluator returned a different candidate than requested: "
+                f"requested {tuple(order)}, got {returned}"
+            )
+        return evaluation
+
+    return checked
 
 
 def exhaustive_search(
@@ -639,6 +640,7 @@ def exhaustive_search(
     ``max_permutations_per_subset`` and ``max_permutation_size``; the resulting optimality claim
     is therefore exactness over *that sampled order space*, not over all permutations.
     """
+    evaluate = checked_evaluator(evaluate)
     canonical = snapshot.canonical(ids)
     n = len(canonical)
     if n > config.optimization.exhaustive_limit:
@@ -874,6 +876,7 @@ def adaptive_search(
     stopped: it does not re-walk the proposal sequence, and it cannot spend budget twice on the
     same candidate.
     """
+    evaluate = checked_evaluator(evaluate)
     canonical = list(snapshot.canonical(ids))
     n = len(canonical)
     budget = config.optimization.max_evaluations or 0

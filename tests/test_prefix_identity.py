@@ -317,3 +317,24 @@ def test_every_field_survives_the_evaluator_wrapper(three_pr_repo, tmp_path):
         )
     assert cached.failed_prefix == fresh.failed_prefix == ("1", "2")
     assert cached.failed_prefix_step == fresh.failed_prefix_step
+
+
+def test_a_mismatched_evaluator_is_rejected_in_budgeted_mode_too():
+    """The contract holds for every search mode, not only for the exact sweep.
+
+    The exact sweep funnels through ``parallel_prefetch``; the adaptive search calls its
+    evaluator through subset and delta-debug helpers as well. Both must refuse a verdict that
+    names a different candidate.
+    """
+
+    def mismatched(order):
+        return Evaluation(
+            candidate=Candidate(("999",)), outcome=Outcome.TEST_FAILURE, duration_ms=0
+        )
+
+    snapshot = snapshot_of(["1", "2", "3"])
+    config = RunConfig.model_validate(
+        {"optimization": {"mode": "budgeted", "max_evaluations": 50, "workers": 1}}
+    )
+    with pytest.raises(RuntimeError, match="different candidate"):
+        search(snapshot.canonical_ids, snapshot=snapshot, config=config, evaluate=mismatched)
