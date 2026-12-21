@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -235,15 +236,36 @@ class IntegrationState:
         }
 
 
+class IntegrationStatus(StrEnum):
+    """How an ordered integration ended.
+
+    ``ERROR`` is deliberately distinct from ``CONFLICT``: a merge command that exited non-zero
+    without an unmerged index (a missing object, a permission error, a full disk, a rejected hook)
+    says nothing about the candidate's trees, and only ``CONFLICT`` may inform a proof.
+    """
+
+    OK = "OK"
+    CONFLICT = "CONFLICT"
+    ERROR = "ERROR"
+
+
 @dataclass(frozen=True, slots=True)
 class IntegrationResult:
-    ok: bool
     states: tuple[IntegrationState, ...]
     worktree: Path
     head_sha: str
     tree_sha: str | None
     conflict_files: tuple[str, ...] = ()
     detail: str = ""
+    #: Typed outcome of the integration. ``ok`` is a convenience view for callers that only
+    #: distinguish success from failure; the three-way status is what classification reads.
+    status: IntegrationStatus = IntegrationStatus.OK
+    #: Return code of the failing git merge, when one failed.
+    returncode: int | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status is IntegrationStatus.OK
 
 
 #: Serialises worktree administration: `git worktree add/remove` mutate shared state in the
@@ -318,14 +340,21 @@ def integrate(
             )
             continue
 
+        # Positive evidence of a conflict is an unmerged index entry. A non-zero merge without
+        # one (missing object, permission error, full disk, rejected hook) proves nothing about
+        # the candidate's trees, so it is an integration error rather than a conflict.
         conflict_output = run_git(
             ["diff", "--name-only", "--diff-filter=U"], worktree, check=False
-        )
+        )  # exit != 0 means the probe could not run: not evidence of anything
         conflicts = tuple(
             line for line in conflict_output.stdout.splitlines() if line.strip()
         )
-        last_conflicts = list(conflicts) or last_conflicts
         message = (merge.stdout + merge.stderr).strip()
+        # Free-text matching alone never creates conclusive evidence, so the decision rests on
+        # the index: unmerged paths present, and the probe itself succeeding. Anything else --
+        # including "cannot tell" -- fails closed to an integration error.
+        is_conflict = conflict_output.returncode == 0 and bool(conflicts)
+        last_conflicts = list(conflicts) or last_conflicts
         states.append(
             IntegrationState(
                 step=index,
@@ -339,26 +368,36 @@ def integrate(
         run_git(["merge", "--abort"], worktree, check=False)
         final_head = head_of(worktree)
         tree = run_git(["rev-parse", f"{final_head}^{{tree}}"], worktree, check=False)
+        if is_conflict:
+            detail = f"merge conflict integrating {pr_id}"
+            status = IntegrationStatus.CONFLICT
+        else:
+            detail = (
+                f"git merge integrating {pr_id} failed with exit {merge.returncode} and no "
+                f"unmerged paths: {message[:300] or 'no diagnostic'}"
+            )
+            status = IntegrationStatus.ERROR
         return IntegrationResult(
-            ok=False,
             states=tuple(states),
             worktree=worktree,
             head_sha=final_head,
             tree_sha=tree.stdout.strip() if tree.returncode == 0 else None,
             conflict_files=tuple(last_conflicts),
-            detail=f"merge conflict integrating {pr_id}",
+            detail=detail,
+            status=status,
+            returncode=merge.returncode,
         )
 
     final_head = head_of(worktree)
     tree = run_git(["rev-parse", f"{final_head}^{{tree}}"], worktree, check=False)
     return IntegrationResult(
-        ok=True,
         states=tuple(states),
         worktree=worktree,
         head_sha=final_head,
         tree_sha=tree.stdout.strip() if tree.returncode == 0 else None,
         conflict_files=(),
         detail="",
+        status=IntegrationStatus.OK,
     )
 
 

@@ -154,9 +154,16 @@ class CandidateEvaluator:
         self.stats.git_merges += len(integration.states)
         merge_states = tuple(state.to_dict() for state in integration.states)
         if not integration.ok:
+            # Only positive conflict evidence makes this MERGE_CONFLICT, which is one of the
+            # outcomes allowed to inform a proof. An integration error is inconclusive.
+            outcome = (
+                Outcome.MERGE_CONFLICT
+                if integration.status is git_ops.IntegrationStatus.CONFLICT
+                else Outcome.INFRASTRUCTURE_FAILURE
+            )
             return Evaluation(
                 candidate=Candidate(candidate),
-                outcome=Outcome.MERGE_CONFLICT,
+                outcome=outcome,
                 duration_ms=0,
                 attempt=attempt,
                 merge_states=merge_states,
@@ -902,16 +909,25 @@ def _fresh_verification(
         try:
             integration = git_ops.integrate(repo, worktree, snapshot.base_sha, order_pairs)
             if not integration.ok:
+                fresh_outcome = (
+                    Outcome.MERGE_CONFLICT
+                    if integration.status is git_ops.IntegrationStatus.CONFLICT
+                    else Outcome.INFRASTRUCTURE_FAILURE
+                )
                 outcomes.append(
                     Evaluation(
                         candidate=Candidate(order),
-                        outcome=Outcome.MERGE_CONFLICT,
+                        outcome=fresh_outcome,
                         duration_ms=0,
                         attempt=attempt,
                         merge_states=tuple(
                             state.to_dict() for state in integration.states
                         ),
-                        detail="fresh verification could not reproduce the merge",
+                        detail=(
+                            "fresh verification could not reproduce the merge"
+                            if fresh_outcome is Outcome.MERGE_CONFLICT
+                            else integration.detail
+                        ),
                     )
                 )
                 continue

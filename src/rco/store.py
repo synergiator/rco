@@ -274,6 +274,8 @@ def evaluation_from_dict(payload: dict[str, Any]) -> Evaluation:
                 exit_code=step.get("exit_code"),
                 duration_ms=step.get("duration_ms", 0),
                 log_tail=step.get("log_tail", ""),
+                timed_out=bool(step.get("timed_out", False)),
+                start_failed=bool(step.get("start_failed", False)),
             )
             for step in payload.get("steps", ())
         ),

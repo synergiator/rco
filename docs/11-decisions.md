@@ -394,3 +394,71 @@ assert the raise in both modes.
 verified as the failing step's tree (`gamma` absent from it), cache and SQLite round-trip, no prefix
 recorded on success, a different order of the same set getting its own key, and a mismatched
 evaluator raising in exact and budgeted mode.
+
+---
+
+## ADR-018 — A conclusive failure requires positive, candidate-specific evidence
+
+**Decision.** Classification fails closed. `MERGE_CONFLICT` is assigned only when Git's index
+reports unmerged paths and the probe itself succeeded (`git diff --name-only --diff-filter=U`,
+exit 0, non-empty output). A non-zero `git merge` without unmerged entries is an integration
+error (`IntegrationStatus.ERROR` -> `INFRASTRUCTURE_FAILURE`), not a conflict. Both runner call
+sites (`_evaluate_attempt` and `_fresh_verification`) read the typed status rather than "not ok".
+
+`StepResult` records *how* a step ended rather than encoding it in the exit code:
+
+- `timed_out` — the verifier's own timeout fired. A command that returns 124 is an ordinary
+  failing test, which it could not be when 124 was the timeout sentinel.
+- `start_failed` — the step never ran (an OSError, or the container provisioning heuristic).
+- `signalled` — a negative exit code, i.e. a signal removed the process.
+
+Reserved statuses are classified without free-text matching (`ambiguous_exit`): 126/127 on both
+backends (command cannot be invoked / not found); 125 only on the container backend (engine
+error — a local gate is free to return 125); and 137/143, which are 128 + SIGKILL/SIGTERM, as
+`UNRESOLVED`. No free-text heuristic creates a conclusive failure; `_actionable_stderr` can only
+downgrade a container failure to inconclusive.
+
+**Reason.** `_evaluate_attempt` mapped every non-zero `git merge` to `MERGE_CONFLICT`, one of
+the three outcomes allowed to inform a proof. Reproduced with `git merge` returning 128 and
+`fatal: bad object HEAD`: `outcome == MERGE_CONFLICT`, `conclusive_failure == True`, so a missing
+object or a rejected hook became certified infeasibility. `verification` treated exit 124 as
+`TIMEOUT` (so `exit 124` was a timeout) and a negative return code as `TEST_FAILURE` (so a killed
+gate was a failing test). Four defects, all the same shape as RCO-01: a conclusive label derived
+from something that proves nothing.
+
+**Exit 124.** The verifier's timeout is now its own state. A gate invoking a test runner that
+chose 124 for itself is a failing test; changing the exit code was the only way to tell them
+apart, because a command is free to return any small number.
+
+**Exit 137 is ambiguous, and the report says so.** `--rm` removes the container, so
+`docker inspect .State.OOMKilled` cannot answer afterwards. OOM is one of several ways to be
+killed by SIGKILL. The outcome is `UNRESOLVED` with a detail stating that OOM and external kill
+are indistinguishable, rather than guessing OOM.
+
+**Compatibility.**
+
+- `IntegrationResult.ok` is now a property of `IntegrationStatus`; it was a required field, so a
+  caller constructing one directly must pass `status` instead. All constructions are internal.
+- `StepResult` gains `timed_out` and `start_failed` (default `False`, additive); the timeout
+  step's `exit_code` is now `None` instead of the synthetic `124`.
+- `EVIDENCE_SCHEMA_VERSION` is 3. The meaning of a stored verdict changed: an old row with
+  `exit_code: 124` recorded a timeout under the old convention, and reading it with
+  `timed_out=False` would reinterpret it as `TEST_FAILURE`. Bumping the version invalidates
+  every older row rather than reinterpreting it, as ADR-016 requires.
+- The fresh-verification path also reads the typed status, so a non-conflict merge error there
+  is `INFRASTRUCTURE_FAILURE` and carries the integration's own diagnostic.
+
+**Pack test incompatibility.** The pack's `test_ambiguous_engine_exit_is_not_certifying`
+configures `"image": "example:tag"` with no digest. Under ADR-016 that unpinned tag is resolved
+before any gate runs, and with `subprocess.run` mocked to return an engine exit the resolution
+pull fails and raises `BackendUnavailable`. That is the RCO-02 behaviour working as designed; the
+pack test predates or conflicts with it. Our tests pin `image_digest`, which is the documented
+way to run without an engine.
+
+**Test.** `tests/test_failure_classification.py` (28 cases): real conflict conclusive with paths;
+six non-conflict merge errors inconclusive; raw return code kept; exit 124 a test failure;
+negative return codes inconclusive; 125/126/127/137/143 classified with 125 backend-specific;
+137 detail states the OOM ambiguity; ordinary exit 1 and container exit 3 still conclusive;
+provisioning stderr only downgrades; free text never certifies; an infrastructure failure on the
+true optimum leaves `upper_bound` at 3 rather than lowering it; inconclusive observations leave
+the certified bound at K with zero constraints.
