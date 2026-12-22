@@ -99,7 +99,7 @@ twice. The bound is below the true optimum.
 
 These were checked against the current source and are consistent with the pack, but were not driven
 to a failing execution. They are planned work, not established defects. `RCO-03` and `RCO-04` have
-since been reproduced and fixed, and their entries removed from this list.
+since been reproduced and fixed, and their entries removed from this list (as is `RCO-10`).
 
 - `verification._base_env` returns `{**os.environ}`, so candidate code runs with the full host
   environment (RCO-08).
@@ -111,8 +111,6 @@ since been reproduced and fixed, and their entries removed from this list.
 - `build_report` falls back to `base_evaluation.outcome` for `verification_result`, so a passing
   base with no RC reports `PASS`; `export_ref` names refs `verified/<base8>-<n>prs`, so two
   different candidates of equal size overwrite each other (RCO-11).
-- `VerificationConfig.has_gates` is true for setup alone, so provisioning counts as an acceptance
-  gate (RCO-10).
 - `greedy_prefix_search` takes no budget parameter: budget 12 spends 14 on the interactions fixture
   (RCO-12). This one *was* measured, during the resume work, and is recorded as limitation 12 in
   [`10-implementation-status.md`](10-implementation-status.md).
@@ -197,14 +195,13 @@ The dependency DAG is the pack's, reproduced in the beads workspace (47 blocking
 epic is a parent rather than a prerequisite, so it does not block wave 1). Topological waves, with
 the two that have landed marked:
 
-1. `RCO-01` ✅, `RCO-14` ✅ (bound defect only), `RCO-02` ✅, `RCO-03` ✅, `RCO-04` ✅, `RCO-10`, `RCO-12`
+1. `RCO-01` ✅, `RCO-14` ✅ (bound defect only), `RCO-02` ✅, `RCO-03` ✅, `RCO-04` ✅, `RCO-10` ✅, `RCO-12`
 2. `RCO-05`, `RCO-08`, `RCO-13`, `RCO-14`, `RCO-17`, `RCO-20`
 3. `RCO-06`, `RCO-07`, `RCO-09`, `RCO-18`, `RCO-21`, `RCO-22`
 4. `RCO-11`, `RCO-15`
 5. `RCO-16`, `RCO-23`
 
-Wave 1 is unblocked and available: `RCO-10` and `RCO-12` remain, covering gate semantics and
-strict budgets. Wave 2 opens as its prerequisites close.
+Wave 1 has `RCO-12` left, covering strict budgets. Wave 2 opens as its prerequisites close.
 
 ## Working rules for this backlog
 
@@ -241,6 +238,7 @@ seam exists. Bringing them in means one module at a time, alongside the issue th
 | `RCO-02` | fixed | `tests/test_evidence_identity.py` (36 cases, green; ADR-016) |
 | `RCO-03` | fixed | `tests/test_prefix_identity.py` (10 cases, green; ADR-017) |
 | `RCO-04` | fixed | `tests/test_failure_classification.py` (35 cases, green; ADR-018) |
+| `RCO-10` | fixed | `tests/test_gate_semantics.py` (17 cases, green; ADR-019) |
 
 Each was reproduced as a failing assertion before the fix. `RCO-01` and `RCO-14` produced a
 certified bound below the true optimum; `RCO-02` keyed stored verdicts on less than the contract
@@ -250,7 +248,8 @@ cardinality level is closed only by conclusive failures on that level), ADR-015 
 bound is computed over the selectable set, to a fixpoint), ADR-016 (evidence identity is the
 whole verification contract), ADR-017 (a prefix failure is evidence about the requested order)
 and ADR-018 (a conclusive failure requires positive, candidate-specific evidence) in
-[`11-decisions.md`](11-decisions.md).
+[`11-decisions.md`](11-decisions.md). `RCO-10` turned a provisioning step into a verified
+candidate; it is ADR-019 (an acceptance gate is required for `PASS`).
 
 The implementations are not the pack's files. The pack ships no licence, so its tests are treated as
 a specification of behaviour and re-implemented against this repository's models and conventions.

@@ -118,6 +118,13 @@ def _print_inspection(payload: dict) -> None:
     for item in payload["ineligible"]:
         print(f"  x {item['id']:>6}  {item['reason']}")
     print(f"policies   : {payload['policies']}")
+    gates = payload.get("gates")
+    if gates:
+        declared = [name for name in ("setup", "build", "test") if gates.get(name)]
+        print(
+            f"gates      : {', '.join(declared) or 'none'}; "
+            f"coverage {gates.get('coverage_level', 'none')}"
+        )
     if payload["findings"]:
         print("findings   :")
         for finding in payload["findings"]:
