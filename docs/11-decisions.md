@@ -659,3 +659,45 @@ is `UNRESOLVED` and blocks export; healthy runs agree on tree and commit; disagr
 attempts are `FLAKY` and never export; a PASS without commit/tree is `UNRESOLVED`; allocator paths
 are unique and the two paths do not share directories. The pack's `test_rco_05_fresh.py` passes
 4/4 (2 failed on the pre-fix tree).
+
+
+---
+
+## ADR-022 — Base verification is the candidate pipeline with the empty order
+
+**Decision.** `verify_base` calls `evaluate_candidate` with `order=()` instead of running
+`verifier.verify` once. Base and candidate are the same question ("does this tree pass the
+declared gates every time?"), so the base gets the same semantics: a fresh worktree from the
+pinned base per declared attempt, the same gate commands and classification, and the same attempt
+aggregation. A disagreement across attempts is `FLAKY`; all-timeout is `TIMEOUT`; all-failure is
+that failure. Only `PASS` starts search; every other outcome blocks optimisation and exports
+nothing. Repair mode is still not implemented.
+
+`Evaluation` gains `attempt_outcomes: tuple[str, ...]` (the per-attempt outcome strings, in order),
+recorded on both the candidate path (including `FLAKY`, whose detail now lists the same tuple) and
+the base path. `build_report` publishes `base_verification.attempts` and
+`base_verification.attempt_outcomes`. `FLAKY` evaluations also keep `tree_sha`/`result_sha` from
+the last attempt when one was resolved (the candidate path already supplied both from the
+integration), so a reader can still tell which tree was being checked.
+
+**Reason.** `verify_base` called `verifier.verify` once and ignored `verification.attempts`. With
+`attempts: 3` and scripted `PASS, TEST_FAILURE, PASS` the package still started an optimisation
+from a base that did not reproduce its own verdict; the same nondeterminism on a candidate was
+classified `FLAKY`. The pack's `test_rco_06_base.py` failed 5 of 6 on `main`.
+
+**Compatibility.** `Evaluation` shape gains one additive field with default `()`, and
+`evaluation_from_dict` defaults it to `()` for records written before it existed (an old record
+made no per-attempt claim). `base_verification` gains `attempts` and `attempt_outcomes`; existing
+keys are unchanged. Base worktrees are named `base-cand-NNNNN` and use the pipeline allocator;
+`retain_worktree` does not retain base worktrees (each attempt is disposable). No schema bump:
+the cache key and evidence identity are unchanged.
+
+**Test.** `tests/test_base_attempts.py` (16 cases): PASS/PASS/PASS, PASS/TEST_FAILURE/PASS ->
+FLAKY, all TIMEOUT -> TIMEOUT, all TEST_FAILURE -> TEST_FAILURE, single PASS, each with the
+recorded `attempt_outcomes`; every attempt gets a distinct disposable worktree with none left
+behind and no leaked writes between attempts; a flaky base never calls `search` and exports
+nothing; all-timeout, all-test-failure and all-build-failure bases never start search; a passing
+base runs every attempt and searches once; `attempts: 1` runs once; `attempt_outcomes` round-trips
+through `Evaluation.to_dict`/`evaluation_from_dict` and an old record claims `()`; a FLAKY
+candidate records its attempt outcomes too. The pack's `test_rco_06_base.py` passes 6/6 (5 failed
+on `main`).

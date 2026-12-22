@@ -126,9 +126,10 @@ Where they differ, they differ explicitly:
 **Implication here.** `_fresh_verification` re-integrated from base but verified only the final
 state, so under `incremental` the export gate was weaker than the search; it is now a thin wrapper
 over the same `evaluate_candidate` pipeline search uses, with an explicit tree-agreement check and
-a separate allocator namespace (RCO-05, ADR-021). `verify_base` still ignores
-`verification.attempts` (RCO-06): the same defect, a caller that reimplemented instead of
-parameterising.
+a separate allocator namespace (RCO-05, ADR-021). `verify_base` was the same
+defect in one more place -- a single unchecked `verify` call that ignored `verification.attempts`
+-- and is now `evaluate_candidate` with the empty order, so the base runs the same attempt
+aggregation as a candidate (RCO-06, ADR-022).
 
 ## 6. The trust boundary is declared, and untrusted work is opt-in
 

@@ -48,8 +48,14 @@ commit; the evidence is scoped to the request, never to the shorter prefix
 failures are `INFRASTRUCTURE_FAILURE`; build and test failures are distinct; a timeout is
 recorded by the verifier when its own timer fires (`StepResult.timed_out`), so a command that
 merely returns 124 is an ordinary failing test. Differing outcomes across
-`verification.attempts` attempts is `FLAKY`. Only `MERGE_CONFLICT`, `BUILD_FAILURE` and
+`verification.attempts` attempts is `FLAKY`, and every evaluation records its per-attempt
+outcomes (`attempt_outcomes`). Only `MERGE_CONFLICT`, `BUILD_FAILURE` and
 `TEST_FAILURE` may inform a proof.
+
+**Base verification** goes through the same `evaluate_candidate` pipeline with the empty order
+(ADR-022): a fresh worktree per declared attempt, the same aggregation, and a base must pass every
+attempt before search starts. `report["base_verification"]` carries `attempts` and
+`attempt_outcomes`; a `FLAKY`, `TIMEOUT` or failing base blocks optimisation and exports nothing.
 
 Git integration is typed: `IntegrationStatus` is `OK`, `CONFLICT` or `ERROR`, and
 `MERGE_CONFLICT` is assigned only when `git diff --diff-filter=U` reports unmerged paths with
