@@ -253,7 +253,8 @@ def evaluate_candidate(
         outcomes.append(current)
 
     last = outcomes[-1]
-    if len({str(item.outcome) for item in outcomes}) > 1:
+    attempt_outcomes = tuple(str(item.outcome) for item in outcomes)
+    if len(set(attempt_outcomes)) > 1:
         return Evaluation(
             candidate=last.candidate,
             outcome=Outcome.FLAKY,
@@ -261,12 +262,15 @@ def evaluate_candidate(
             attempt=len(outcomes),
             merge_states=last.merge_states,
             steps=last.steps,
+            tree_sha=last.tree_sha,
+            result_sha=last.result_sha,
             detail=(
                 f"inconsistent outcomes across {len(outcomes)} attempts: "
-                f"{[str(item) for item in outcomes]}"
+                f"{list(attempt_outcomes)}"
             ),
+            attempt_outcomes=attempt_outcomes,
         )
-    return last
+    return replace(last, attempt_outcomes=attempt_outcomes)
 
 
 class CandidateEvaluator:
@@ -379,22 +383,22 @@ class BatchEvaluator:
 def verify_base(
     *, repo: Path, snapshot: Snapshot, config: RunConfig, verifier: Verifier, work_root: Path
 ) -> Evaluation:
-    """The base commit must pass; a failing base is explicit and blocks optimization."""
-    worktree = work_root / "base"
-    if worktree.exists():
-        shutil.rmtree(worktree, ignore_errors=True)
-    git_ops.create_worktree(repo, snapshot.base_sha, worktree)
-    try:
-        gate = verifier.verify(worktree)
-    finally:
-        git_ops.remove_worktree(repo, worktree)
-    return Evaluation(
-        candidate=Candidate(()),
-        outcome=gate.outcome,
-        duration_ms=gate.duration_ms,
-        steps=gate.steps,
-        result_sha=snapshot.base_sha,
-        detail=gate.detail,
+    """The base commit must pass every declared attempt; a failing base blocks optimization.
+
+    Uses the same ``evaluate_candidate`` pipeline as candidates, with the empty order: a fresh
+    worktree from the pinned base per attempt, the same gate commands and classification, and
+    the same attempt aggregation. ``verification.attempts > 1`` therefore detects a flaky base
+    (disagreeing outcomes -> ``FLAKY``) instead of starting optimisation from evidence that did
+    not reproduce. Each attempt gets its own disposable worktree; none is left behind.
+    """
+    return evaluate_candidate(
+        repo=repo,
+        snapshot=snapshot,
+        config=config,
+        verifier=verifier,
+        allocator=WorktreeAllocator(work_root, namespace="base-"),
+        order=(),
+        keep_worktrees=False,
     )
 
 
@@ -477,6 +481,8 @@ def build_report(
         "base_verification": {
             "outcome": str(base_evaluation.outcome),
             "detail": base_evaluation.detail,
+            "attempts": config.verification.attempts,
+            "attempt_outcomes": list(getattr(base_evaluation, "attempt_outcomes", ()) or ()),
             "coverage": _gate_coverage(getattr(base_evaluation, "steps", ())),
             "coverage_level": _coverage_level(getattr(base_evaluation, "steps", ())),
         },

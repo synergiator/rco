@@ -256,6 +256,10 @@ class Evaluation:
     failed_prefix: tuple[str, ...] = ()
     #: Step index and gate detail of the failing prefix, when one failed.
     failed_prefix_step: int | None = None
+    #: Outcome of every attempt in order. A single attempt is ``("PASS",)`` or similar; a
+    #: disagreement across attempts is ``("PASS", "TEST_FAILURE")`` and the overall outcome is
+    #: ``FLAKY``. Empty only on records written before the field existed.
+    attempt_outcomes: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -280,4 +284,5 @@ class Evaluation:
             "worktree": self.worktree,
             "failed_prefix": list(self.failed_prefix),
             "failed_prefix_step": self.failed_prefix_step,
+            "attempt_outcomes": list(self.attempt_outcomes),
         }

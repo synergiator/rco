@@ -287,4 +287,7 @@ def evaluation_from_dict(payload: dict[str, Any]) -> Evaluation:
         # and ``()`` says exactly that rather than inventing one.
         failed_prefix=tuple(payload.get("failed_prefix") or ()),
         failed_prefix_step=payload.get("failed_prefix_step"),
+        # Absent in records written before the field existed: an old record did not state its
+        # per-attempt outcomes, and ``()`` says exactly that rather than inventing one.
+        attempt_outcomes=tuple(payload.get("attempt_outcomes") or ()),
     )
