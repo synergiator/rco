@@ -25,7 +25,7 @@ from rco.models import (
 )
 from rco.optimization import Relations, SearchProgress, SearchResult, search
 from rco.store import Store, cache_key, run_key
-from rco.verification import BackendUnavailable, Verifier
+from rco.verification import BackendUnavailable, Verifier, untrusted_local_refusal
 
 
 @dataclass(slots=True)
@@ -902,6 +902,9 @@ def run_optimize(
     """
     from rco.config import SearchMode
 
+    refusal = untrusted_local_refusal(config)
+    if refusal is not None:
+        raise RunError(refusal)
     if mode_override:
         config.optimization.mode = SearchMode(mode_override)
     if workers_override:
@@ -1277,6 +1280,9 @@ def verify_candidate(
     output_dir: Path,
 ) -> list[Evaluation]:
     """``rco verify``: verify explicitly named ordered candidates."""
+    refusal = untrusted_local_refusal(config)
+    if refusal is not None:
+        raise RunError(refusal)
     snapshot = _snapshot_through_provider(repo_path, base_ref, config)
     output_dir.mkdir(parents=True, exist_ok=True)
     work_root = output_dir / "worktrees"
@@ -1342,6 +1348,9 @@ def inspect_repository(repo_path: str, base_ref: str | None, config: RunConfig) 
                 "verification.image is a mutable tag; pin image_digest for reproducible "
                 "cache identity"
             )
+    refusal = untrusted_local_refusal(config)
+    if refusal is not None:
+        blocking.append(refusal)
     if config.optimization.ordering.value == "permutation":
         findings.append(
             f"permutation ordering explores up to {config.optimization.max_permutations_per_subset}"

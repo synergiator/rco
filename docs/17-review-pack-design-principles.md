@@ -146,10 +146,14 @@ The pack is careful about the limit of that claim: containers are not a hostile-
 commands are host-approved but the tests they run can be modified by the PR, and both facts are
 documented rather than implied away. Secrets are hashed in evidence and redacted in logs.
 
-**Implication here.** `_base_env` returns `{**os.environ}`, so candidate code sees the full host
-environment (RCO-08) — including any token present in the CI or operator shell. This is the one
-principle where the current default is actively unsafe rather than merely loose, because the pack's
-GitHub provider work makes untrusted PRs a realistic input.
+**Implication here.** `_base_env` returned `{**os.environ}`, so candidate code saw the full host
+environment (RCO-08) — including any token present in the CI or operator shell. This landed with
+the explicit trust boundary: remote provider snapshots are refused on the local backend unless
+`verification.allow_untrusted_local: true` is set, the candidate environment is allowlisted and
+secret-named values are redacted, containers add read-only root/`no-new-privileges`/non-root and
+tmpfs limits, and Git plumbing disables host hooks, fsmonitor and credential helpers. The
+limitations are stated in `docs/04-verification.md` and ADR-024: containers are not a hostile-code
+boundary and tests can be modified by the PR.
 
 ## 7. Own what you spawn, name it uniquely, and clean it up
 

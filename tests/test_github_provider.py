@@ -91,7 +91,13 @@ def run_config(settings: GitHubConfig, **repository) -> RunConfig:
     return RunConfig.model_validate(
         {
             "repository": {"provider": "github", "github": settings.model_dump(), **repository},
-            "verification": {"backend": "local", "test": [PYTEST_COMMAND]},
+            "verification": {
+                "backend": "local",
+                "test": [PYTEST_COMMAND],
+                # Remote provider snapshots are untrusted code; tests exercising the local
+                # backend over such a snapshot opt in explicitly (RCO-08).
+                "allow_untrusted_local": True,
+            },
             "optimization": {"workers": 1, "max_evaluations": 40},
         }
     )

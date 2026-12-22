@@ -21,6 +21,9 @@ verification:
   attempts: 1
   env:
     CI: "1"
+  # Remote provider (github) snapshots are untrusted code. The local backend refuses them unless
+  # this explicit opt-in is set; prefer backend: container with a pinned image.
+  allow_untrusted_local: false
   retain_worktree: false
 optimization:
   mode: budgeted

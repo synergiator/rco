@@ -326,7 +326,7 @@ def test_report_publishes_the_evidence_contract(repo_factory, tmp_path):
     """The report must answer "what contract produced this?" without reading the config file."""
     report, _ = _run(repo_factory, tmp_path)
     evidence = report["identity"]["evidence"]
-    assert evidence["schema_version"] == 3
+    assert evidence["schema_version"] == 4
     assert evidence["backend"] == "local"
     assert evidence["attempts"] == 1
     assert evidence["reusable"] is True

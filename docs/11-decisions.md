@@ -716,3 +716,68 @@ A non-PASS fresh recheck of a candidate that passed during search is a contradic
 **Compatibility.** `Evaluation` and cache keys are unchanged. `VerificationConfig` gains `final_verification_budget` (additive, default 5). Reports gain `final_verification`, `search.original` and markdown gains a `## Final verification` section. `Store.put_evaluation` now returns a bool; existing callers ignore the return. A `SearchResult` built directly without `witnesses` still falls back to the incumbent. No evidence schema bump: the quarantine is per cache key and is consulted at read/write time.
 
 **Test.** `tests/test_fresh_recovery.py` (13 cases): fallback to the next witness with revised IDs/LB and separate original search verdict; reproducible equal-cardinality ordering; deterministic shortlist ranking; exact and adaptive search recording all passing witnesses; all fresh failures exporting nothing with LB 0 and UNKNOWN; smaller fallback downgrading OPTIMAL to FEASIBLE; quarantine visible in the store, refused writes, physical re-evaluation on the next invocation and lift on a fresh PASS; a contradictory recheck not converted to a proven failure; explicit final-budget exhaustion with no export; final budget changing neither evidence identity nor resume digest; coherent selected IDs/SHA/verified flag; healthy run with one final attempt and no fallback. The pack's `test_rco_07_fallback.py` passes 2/2 (both failed on `main`).
+
+
+---
+
+## ADR-024 — Trust boundary, allowlisted environment and safe Git plumbing (RCO-08)
+
+**Decision.** Local execution is trusted-only. A remote provider snapshot (`github`) is untrusted
+pull-request code: `verification.backend: local` refuses it before any gate runs unless
+`verification.allow_untrusted_local: true` is set (the container backend is the isolated option).
+The refusal is reported by `rco inspect` as a blocking finding and as an actionable `RunError` by
+`rco optimize`/`verify`, before snapshot execution starts.
+
+Candidate processes run under an allowlisted environment: only `PATH`, `LANG`, `LC_ALL`,
+`LC_CTYPE`, `LC_TIME` and `TZ` are inherited; provider tokens, SSH agents, cloud credentials,
+container daemon sockets and `HOME` are dropped. Declared `verification.env` is added on top; in
+untrusted mode secret-named values (the existing `SECRET_ENV_MARKERS` list) are refused outright
+and their values are redacted from log tails. The container engine process itself runs with its
+own small allowlist (`PATH`, `DOCKER_HOST`, `DOCKER_CONFIG`, `TMPDIR`).
+
+The container argv adds `--read-only` with a `noexec,nosuid,nodev` `/tmp` tmpfs, keeps `--network
+none` (unless declared), `--cap-drop ALL`, `no-new-privileges`, `--pids-limit`, `--memory`,
+`--cpus`, and a non-root `--user` (the host uid/gid, or `65534:65534` when the host is root). No
+sockets, home directories or other host paths are mounted. The image reference is resolved once
+in `_run_container_step` before execution; inspecting the argv formats the declared reference and
+does not require an engine.
+
+Git plumbing runs with `core.hooksPath=/dev/null`, `core.fsmonitor=false`, an empty
+`credential.helper`, `core.pager=cat`, `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`,
+and scrubs ambient `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE`/`GIT_CONFIG_*` redirections. Host
+hooks, fsmonitor commands and credentials in a user's global config therefore cannot execute or
+leak while RCO integrates or checks out candidate trees.
+
+**Reason.** `_base_env` returned `{**os.environ}`, so a GitHub-sourced PR's build/test gate
+inherited every credential in the operator or CI shell. `_container_argv` omitted
+`no-new-privileges`, resource limits, non-root fallback for root hosts and any tmpfs. `run_git`
+inherited user Git configuration, so a repository `core.hooksPath` with a `post-checkout` hook
+executed on the host during `git worktree add`. The pack's `test_rco_08_security.py` failed 8 of
+8: five ambient-secret cases, container argv, host hook, and remote-local refusal.
+
+**Compatibility.** `VerificationConfig` gains `allow_untrusted_local: false`. Provider tests that
+drive the local backend over a fixture remote now opt in explicitly. `EVIDENCE_SCHEMA_VERSION` is
+bumped to 4 because identity now includes `runtime_env` (the allowlisted ambient environment, also
+part of `resume_digest`), so old records are not reinterpreted under the new contract.
+`repository.provider == "local"` workflows (the default) are unchanged. No new dependency, no new
+backend.
+
+**Limitations (documented threat model).** Ordinary Docker/Podman isolation is not a hardened
+hostile-code boundary: a kernel/engine escape or a mounted writable worktree leaves the host and
+other containers reachable. Gate commands are host-approved, but the tests they run can be
+modified by a PR; an external, PR-independent test suite is the only defence against a PR that
+deletes or weakens tests. `allow_untrusted_local` deliberately restores host execution with the
+allowlisted environment and safe Git plumbing; it does not sandbox the process, filesystem or
+network. Disposable storage per worktree, `retain_worktree` and the parent output directory remain
+host-writable. The engine's own daemon socket is reachable by the engine process, not by the
+candidate container.
+
+**Test.** `tests/test_execution_hardening.py` (19 cases): seven ambient secret variables,
+allowlist (drops `HOME`, `PYTHONPATH`, unlisted variables and secrets while keeping declared and
+allowed values), secret redaction in logs, remote+local refusal before any gate with no report,
+trusted opt-in, refusal of secret-named configured env in untrusted mode, direct `Verifier`
+refusal, `inspect` blocking/finding, hardened container argv (limits, non-root, tmpfs, read-only,
+only the worktree mounted, no secret/token/socket/home), root host never maps to root in the
+container, engine process environment allowlist, host hook/fsmonitor/global-config non-execution,
+and global-config isolation of Git plumbing. The pack's `test_rco_08_security.py` passes 8/8 (8
+failed on `main`).

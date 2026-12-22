@@ -22,7 +22,12 @@ CONFIG_VERSION = 1
 #: Version of the persisted-evidence schema. Bumping it invalidates every record written under an
 #: older version, because the meaning of a stored verdict changed and old records must not be
 #: reinterpreted under new semantics.
-EVIDENCE_SCHEMA_VERSION = 3
+EVIDENCE_SCHEMA_VERSION = 4
+
+#: Ambient environment variables candidate gate processes inherit. Everything else (provider
+#: tokens, SSH agents, cloud credentials, Docker sockets, HOME) is dropped. Declared
+#: ``verification.env`` is added on top; configured values are never part of this allowlist.
+ALLOWED_RUNTIME_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_TIME", "TZ")
 
 #: Environment variables whose *values* are never persisted. Their presence is part of identity
 #: (a contract that reads a different token store is a different contract); the value is hashed so
@@ -136,6 +141,10 @@ class VerificationConfig(BaseModel):
     final_verification_budget: int = Field(default=5, ge=1)
     env: dict[str, str] = Field(default_factory=dict)
     retain_worktree: bool = False
+    #: Explicit opt-in to execute gates locally for a remote (untrusted) provider snapshot.
+    #: The local backend assumes trusted PRs; without this flag a remote provider with a local
+    #: backend is refused before any gate runs. Use the container backend or opt in deliberately.
+    allow_untrusted_local: bool = False
 
     @field_validator("setup", "build", "test")
     @classmethod
@@ -281,7 +290,13 @@ class RunConfig(BaseModel):
         verification = dict(payload.get("verification") or {})
         verification.pop("final_verification_budget", None)
         payload["verification"] = verification
+        # The allowlisted ambient environment is part of what a checkpoint was recorded under.
+        payload["runtime_env"] = self._env_identity(self._allowed_runtime_env())
         return digest(payload)
+
+    @staticmethod
+    def _allowed_runtime_env() -> dict[str, str]:
+        return {key: os.environ[key] for key in ALLOWED_RUNTIME_ENV if key in os.environ}
 
     def environment_digest(self) -> str:
         """Identity of the verification environment, separate from the search config.
@@ -319,6 +334,9 @@ class RunConfig(BaseModel):
             "policy": str(verification.policy),
             # Hashed, not raw: identity must distinguish two contracts without persisting secrets.
             "env": self._env_identity(verification.env),
+            # The allowlisted ambient values candidate code actually inherits. A different
+            # PATH/toolchain is a different execution contract.
+            "runtime_env": self._env_identity(self._allowed_runtime_env()),
             "resources": {
                 "cpu_per_worker": self.resources.cpu_per_worker,
                 "memory_mb_per_worker": self.resources.memory_mb_per_worker,

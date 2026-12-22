@@ -10,16 +10,73 @@ declared resource limits and, by default, no network.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from rco.config import RunConfig, VerificationConfig
+from rco.config import (
+    ALLOWED_RUNTIME_ENV,
+    SECRET_ENV_MARKERS,
+    Backend,
+    RunConfig,
+    VerificationConfig,
+)
 from rco.models import Outcome, StepResult
 
 LOG_TAIL_CHARS = 4000
+
+#: Engine environment allowlist. The container engine process is trusted infrastructure, but it
+#: still has no reason to see provider tokens or agent sockets; it needs its binary path and,
+#: for rootless setups, its socket.
+ENGINE_ENV_ALLOWLIST = ("PATH", "DOCKER_HOST", "DOCKER_CONFIG", "TMPDIR")
+_SECRET_VALUE = re.compile(r"(?i)secret|token|password|passwd|credential|api_key|auth")
+
+
+def is_secret_env(name: str) -> bool:
+    upper = name.upper()
+    return any(marker in upper for marker in SECRET_ENV_MARKERS)
+
+
+def untrusted_local_refusal(config: RunConfig) -> str | None:
+    """Why this configuration may not run untrusted code on the host, or ``None``.
+
+    Local execution assumes trusted PRs. A remote provider yields untrusted code, so the local
+    backend is refused unless ``verification.allow_untrusted_local`` is explicitly set; the
+    container backend is the isolated option. In untrusted mode secret-named configured
+    environment values are refused outright: credentials never belong in candidate execution.
+    """
+
+    verification = config.verification
+    if config.repository.provider == "local":
+        return None
+    leaked = sorted(name for name in verification.env if is_secret_env(name))
+    if leaked:
+        return (
+            "untrusted verification refuses secret-named environment variables in "
+            f"verification.env: {leaked}; credentials are never passed to candidate execution"
+        )
+    if verification.backend is Backend.CONTAINER:
+        return None
+    if not verification.allow_untrusted_local:
+        return (
+            f"provider {config.repository.provider!r} yields untrusted pull-request code; the "
+            "local verification backend runs it on the host and requires explicit trust. Use "
+            "verification.backend: container with a pinned image, or opt in with "
+            "verification.allow_untrusted_local: true (allowlisted environment, local host "
+            "execution)"
+        )
+    return None
+
+
+def _allowed_runtime_env() -> dict[str, str]:
+    return {key: os.environ[key] for key in ALLOWED_RUNTIME_ENV if key in os.environ}
+
+
+def _engine_env() -> dict[str, str]:
+    return {key: os.environ[key] for key in ENGINE_ENV_ALLOWLIST if key in os.environ}
 
 
 class BackendUnavailable(RuntimeError):
@@ -27,7 +84,6 @@ class BackendUnavailable(RuntimeError):
 
 
 def backend_available(config: VerificationConfig) -> bool:
-    from rco.config import Backend
 
     if config.backend is Backend.LOCAL:
         return True
@@ -176,6 +232,15 @@ def _container_name(worktree: Path, sequence: int) -> str:
     return f"rco-{worktree.name}-{sequence}".replace("/", "-")[:63]
 
 
+def _container_user() -> str:
+    """Non-root container uid:gid. Root on the host must not become root in the container."""
+    uid = os.getuid()
+    gid = os.getgid()
+    if uid == 0:
+        uid = gid = 65534
+    return f"{uid}:{gid}"
+
+
 class Verifier:
     """Runs the configured gates over one integrated worktree."""
 
@@ -183,6 +248,9 @@ class Verifier:
         self.config = config
         self.verification = config.verification
         self.workdir_root = workdir_root or Path(".rco")
+        refusal = untrusted_local_refusal(config)
+        if refusal is not None:
+            raise ValueError(refusal)
         if self.verification.backend.value == "container" and not backend_available(
             self.verification
         ):
@@ -330,11 +398,28 @@ class Verifier:
         return self._run_local_step(worktree, category, index, command)
 
     def _base_env(self) -> dict[str, str]:
-        env = {**os.environ}
+        """The allowlisted environment candidate code runs under.
+
+        Only a small set of runtime variables is inherited; provider tokens, SSH agents, cloud
+        credentials and container daemon sockets are dropped. Declared ``verification.env`` is
+        added on top.
+        """
+        env = _allowed_runtime_env()
         env.update(self.verification.env)
         env.setdefault("CI", "1")
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         return env
+
+    def _redact(self, text: str) -> str:
+        """Remove configured secret values from a log tail or diagnostic."""
+        secret_values = [
+            value
+            for name, value in self.verification.env.items()
+            if value and (is_secret_env(name) or _SECRET_VALUE.search(value))
+        ]
+        for value in sorted(secret_values, key=len, reverse=True):
+            text = text.replace(value, "***")
+        return text
 
     def _run_local_step(
         self, worktree: Path, category: str, index: int, command: str
@@ -357,7 +442,9 @@ class Verifier:
                 command=command,
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                log_tail=_tail((exc.stdout or "") if isinstance(exc.stdout, str) else ""),
+                log_tail=self._redact(
+                    _tail((exc.stdout or "") if isinstance(exc.stdout, str) else "")
+                ),
                 timed_out=True,
             )
         except OSError as exc:
@@ -376,16 +463,23 @@ class Verifier:
             command=command,
             exit_code=completed.returncode,
             duration_ms=int((time.monotonic() - started) * 1000),
-            log_tail=_tail(
-                (completed.stdout or "")
-                + ("\n" + completed.stderr if completed.stderr else "")
+            log_tail=self._redact(
+                _tail(
+                    (completed.stdout or "")
+                    + ("\n" + completed.stderr if completed.stderr else "")
+                )
             ),
         )
 
     def _container_argv(self, worktree: Path, index: int, command: str) -> list[str]:
         engine = shutil.which("docker") or shutil.which("podman") or "docker"
         resources = self.config.resources
-        image = self.resolved_image
+        # Building the argv is pure formatting and must not require an engine; execution
+        # resolves the immutable image reference first (_run_container_step), so what actually
+        # runs is always the resolved digest.
+        image = self._resolved_image or normalise_image_reference(
+            self.verification.image, self.verification.image_digest
+        )
         argv = [
             engine,
             "run",
@@ -401,19 +495,22 @@ class Verifier:
             "--memory",
             f"{resources.memory_mb_per_worker}m",
             "--user",
-            f"{os.getuid()}:{os.getgid()}",
+            _container_user(),
             "--pids-limit",
             "512",
             "--cap-drop",
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,noexec,size=256m",
+            "--read-only",
         ]
         if not resources.network:
             argv += ["--network", "none"]
         for key, value in self.verification.env.items():
             argv += ["--env", f"{key}={value}"]
-        argv += ["--env", "CI=1"]
+        argv += ["--env", "CI=1", "--env", "PYTHONDONTWRITEBYTECODE=1"]
         # Git refuses worktrees owned by another uid; mark them safe inside the container.
         argv += [image, "sh", "-c", command]
         return argv
@@ -422,6 +519,7 @@ class Verifier:
         self, worktree: Path, category: str, index: int, command: str
     ) -> StepResult:
         started = time.monotonic()
+        _ = self.resolved_image
         argv = self._container_argv(worktree, index, command)
         try:
             completed = subprocess.run(
@@ -429,6 +527,7 @@ class Verifier:
                 cwd=str(worktree),
                 capture_output=True,
                 text=True,
+                env=_engine_env(),
                 timeout=self.verification.timeout_seconds,
                 check=False,
             )
@@ -468,8 +567,10 @@ class Verifier:
             command=command,
             exit_code=completed.returncode,
             duration_ms=int((time.monotonic() - started) * 1000),
-            log_tail=_tail(
-                (completed.stdout or "")
-                + ("\n" + completed.stderr if completed.stderr else "")
+            log_tail=self._redact(
+                _tail(
+                    (completed.stdout or "")
+                    + ("\n" + completed.stderr if completed.stderr else "")
+                )
             ),
         )
