@@ -419,6 +419,8 @@ def build_report(
     fresh: Evaluation | None,
     exported_ref: str | None,
     config_path: str | None,
+    original_search: dict[str, Any] | None = None,
+    final_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     selected = list(result.selected)
     selected_set = set(selected)
@@ -503,6 +505,13 @@ def build_report(
             "evaluation_budget": config.optimization.max_evaluations,
             "evaluations_spent": result.evaluations,
             "bound": _bound_block(result, relations),
+            "original": original_search
+            or {
+                "status": str(result.status),
+                "lower_bound": result.lower_bound,
+                "upper_bound": result.upper_bound,
+                "selected": selected,
+            },
         },
         "accounting": {
             # Logical reservations: every attempted ordered candidate, including cache hits
@@ -525,6 +534,18 @@ def build_report(
         "excluded_prs": excluded,
         "release_candidate": None,
         "exported_ref": exported_ref,
+        "final_verification": final_verification
+        or {
+            "budget": config.verification.final_verification_budget,
+            "attempted": 0,
+            "exhausted": False,
+            "fallback": False,
+            "attempts": [],
+            "contradicted": [],
+            "quarantine_lifted": [],
+            "verified": False,
+            "selected": [],
+        },
     }
     if fresh is not None and fresh.outcome is Outcome.PASS:
         coverage = _gate_coverage(fresh.steps)
@@ -785,6 +806,24 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"| {item['id']} | {item['reason']} |")
     else:
         lines.append("_None._")
+    final_block = report.get("final_verification") or {}
+    if final_block:
+        lines += [
+            "",
+            "## Final verification",
+            "",
+            f"- budget: {final_block.get('budget')}; attempted: {final_block.get('attempted')}; "
+            f"exhausted: {final_block.get('exhausted')}; fallback: {final_block.get('fallback')}",
+        ]
+        for item in final_block.get("attempts", ()):
+            lines.append(
+                f"- candidate `{', '.join(item.get('order', ()))}`: {item.get('outcome')}"
+            )
+        if final_block.get("contradicted"):
+            lines.append(
+                "- contradicted (quarantined, unresolved): "
+                + "; ".join(", ".join(order) for order in final_block["contradicted"])
+            )
     if report["release_candidate"]:
         rc = report["release_candidate"]
         lines += ["", "## Release candidate", ""]
@@ -985,32 +1024,126 @@ def run_optimize(
         progress=progress,
     )
 
-    # Fresh, cache-independent verification of the selected candidate.
+    # Fresh, cache-independent verification of the ranked shortlist, within its own budget.
+    # The search verdict is captured first: a contradiction downgrades the returned result
+    # rather than rewriting what search found.
+    original_search = {
+        "status": str(result.status),
+        "lower_bound": result.lower_bound,
+        "upper_bound": result.upper_bound,
+        "selected": list(result.selected),
+    }
+    final_budget = config.verification.final_verification_budget
     fresh: Evaluation | None = None
     exported_ref: str | None = None
+    final_attempts: list[dict[str, Any]] = []
+    contradicted: list[list[str]] = []
+    quarantine_lifted: list[list[str]] = []
+    final_exhausted = False
+    fallback_used = False
     if result.incumbent is not None:
-        selected_order = result.incumbent.candidate.ordered_ids
-        key = inner.key_for(selected_order)
-        fresh = _fresh_verification(
-            repo=repo,
-            snapshot=snapshot,
-            config=config,
-            verifier=verifier,
-            work_root=work_root,
-            order=selected_order,
-            expected_tree=result.incumbent.tree_sha,
-            stats=inner.stats,
-        )
-        if fresh.outcome is Outcome.PASS and fresh.result_sha:
-            exported_ref = git_ops.export_ref(
-                repo, f"verified/{snapshot.base_sha[:8]}-{len(selected_order)}prs",
-                fresh.result_sha,
+        shortlist = result.ranked_witnesses(snapshot.canonical_ids)
+        for expected in shortlist:
+            if len(final_attempts) >= final_budget:
+                final_exhausted = True
+                break
+            order = tuple(expected.candidate.ordered_ids)
+            key = inner.key_for(order)
+            was_quarantined = inner.store.is_quarantined(key)
+            attempt = _fresh_verification(
+                repo=repo,
+                snapshot=snapshot,
+                config=config,
+                verifier=verifier,
+                work_root=work_root,
+                order=order,
+                expected_tree=expected.tree_sha,
+                stats=inner.stats,
             )
-            inner.store.put_evaluation(key, inner.snapshot_digest, fresh)
-        else:
+            final_attempts.append(
+                {
+                    "order": list(order),
+                    "outcome": str(attempt.outcome),
+                    "detail": attempt.detail,
+                    "duration_ms": attempt.duration_ms,
+                    "attempt_outcomes": list(attempt.attempt_outcomes),
+                    "tree_sha": attempt.tree_sha,
+                    "result_sha": attempt.result_sha,
+                }
+            )
+            if attempt.outcome is Outcome.PASS and attempt.result_sha:
+                fresh = attempt
+                exported_ref = git_ops.export_ref(
+                    repo,
+                    f"verified/{snapshot.base_sha[:8]}-{len(order)}prs",
+                    attempt.result_sha,
+                )
+                if was_quarantined:
+                    # Only a fresh physical PASS lifts a quarantine; the contradicted cached
+                    # verdict was never reused as evidence.
+                    inner.store.clear_quarantine(key)
+                    quarantine_lifted.append(list(order))
+                inner.store.put_evaluation(key, inner.snapshot_digest, attempt)
+                break
+            # Every shortlist entry was a PASS during search, so a non-PASS recheck contradicts
+            # that evidence. Quarantine the cached PASS so no later invocation can replay it as
+            # certifying evidence, and record the candidate as contradicted/unresolved. One
+            # contradictory observation is not a proven failure of the candidate.
+            contradicted.append(list(order))
+            reason = (
+                f"fresh re-verification returned {attempt.outcome} against a search PASS; "
+                "conflicting observations are unresolved"
+            )
+            inner.store.quarantine(
+                key,
+                inner.snapshot_digest,
+                attempt,
+                reason,
+            )
             result.notes.append(
                 "fresh re-verification did not pass "
-                f"(outcome {fresh.outcome}); the candidate is reported as unverified"
+                f"(outcome {attempt.outcome}) for order {list(order)}; earlier PASS evidence "
+                "is quarantined as unresolved (conflicting observations) and the next verified "
+                "candidate is tried"
+            )
+            fresh = attempt
+        if final_exhausted:
+            result.notes.append(
+                f"final-verification budget ({final_budget}) exhausted with "
+                f"{len(final_attempts)} candidate(s) rechecked; no unverified candidate is "
+                "exported"
+            )
+        if fresh is not None and fresh.outcome is Outcome.PASS:
+            chosen_order = tuple(fresh.candidate.ordered_ids)
+            if chosen_order != tuple(result.selected):
+                fallback_used = True
+            # Revise the result to the candidate that actually reproduced: the lower bound is
+            # its cardinality, and an optimality claim survives only if the bound still meets
+            # it.
+            result.incumbent = fresh
+            result.lower_bound = len(chosen_order)
+            if result.status is Status.OPTIMAL:
+                if result.lower_bound == result.upper_bound:
+                    result.reason = (
+                        "certified bound met by a freshly verified candidate of size "
+                        f"{result.lower_bound}"
+                    )
+                else:
+                    result.status = Status.FEASIBLE
+                    result.reason = (
+                        "fresh verification selected a smaller candidate of size "
+                        f"{result.lower_bound}; the certified upper bound is "
+                        f"{result.upper_bound}"
+                    )
+        else:
+            # No shortlisted candidate reproduced. The search incumbent stays in the report as
+            # the candidate that was selected but not verified (its outcome explains why), but
+            # no positive lower bound rests on revoked evidence and no optimality or
+            # feasibility claim survives.
+            result.lower_bound = 0
+            result.status = Status.UNKNOWN
+            result.reason = (
+                "no search-verified candidate reproduced under independent fresh verification"
             )
 
     relations = Relations.from_config(config.optimization.relations, snapshot.canonical_ids)
@@ -1025,6 +1158,24 @@ def run_optimize(
         fresh=fresh,
         exported_ref=exported_ref,
         config_path=config_path,
+        original_search=original_search,
+        final_verification={
+            "budget": final_budget,
+            "attempted": len(final_attempts),
+            "exhausted": final_exhausted,
+            "fallback": fallback_used,
+            "attempts": final_attempts,
+            "contradicted": contradicted,
+            "quarantine_lifted": quarantine_lifted,
+            "verified": bool(
+                fresh is not None and fresh.outcome is Outcome.PASS and exported_ref
+            ),
+            "selected": (
+                list(fresh.candidate.ordered_ids)
+                if fresh is not None and fresh.outcome is Outcome.PASS
+                else []
+            ),
+        },
     )
     if provider_notes:
         # Declared limitations of the snapshot (missing token, API unreachable) belong with

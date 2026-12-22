@@ -131,6 +131,9 @@ class VerificationConfig(BaseModel):
     test: list[str] = Field(default_factory=list)
     timeout_seconds: int = 600
     attempts: int = Field(default=1, ge=1, le=5)
+    #: Logical trials for final re-verification of the ranked candidate shortlist, separate
+    #: from the search budget. One unit is one candidate's independent recheck.
+    final_verification_budget: int = Field(default=5, ge=1)
     env: dict[str, str] = Field(default_factory=dict)
     retain_worktree: bool = False
 
@@ -273,6 +276,11 @@ class RunConfig(BaseModel):
         optimization.pop("max_evaluations", None)
         optimization.pop("wall_clock_seconds", None)
         payload["optimization"] = optimization
+        # The final-verification budget bounds how many candidates are rechecked, not what a
+        # verification means and not which search this is; raising it continues the same run.
+        verification = dict(payload.get("verification") or {})
+        verification.pop("final_verification_budget", None)
+        payload["verification"] = verification
         return digest(payload)
 
     def environment_digest(self) -> str:

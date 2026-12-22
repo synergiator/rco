@@ -129,7 +129,9 @@ over the same `evaluate_candidate` pipeline search uses, with an explicit tree-a
 a separate allocator namespace (RCO-05, ADR-021). `verify_base` was the same
 defect in one more place -- a single unchecked `verify` call that ignored `verification.attempts`
 -- and is now `evaluate_candidate` with the empty order, so the base runs the same attempt
-aggregation as a candidate (RCO-06, ADR-022).
+aggregation as a candidate (RCO-06, ADR-022), and the shortlist is what gives final verification its
+own budget and makes a failed fresh check fall through to the next verified witness rather than
+stopping (RCO-07, ADR-023).
 
 ## 6. The trust boundary is declared, and untrusted work is opt-in
 

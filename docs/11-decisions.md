@@ -701,3 +701,18 @@ base runs every attempt and searches once; `attempts: 1` runs once; `attempt_out
 through `Evaluation.to_dict`/`evaluation_from_dict` and an old record claims `()`; a FLAKY
 candidate records its attempt outcomes too. The pack's `test_rco_06_base.py` passes 6/6 (5 failed
 on `main`).
+
+
+---
+
+## ADR-023 — Final verification walks a ranked witness shortlist and quarantines contradicted evidence
+
+**Decision.** Search records every distinct passing ordered candidate it observes (`SearchResult.witnesses`), not only the adopted incumbent. Final independent verification walks that shortlist ranked by cardinality descending and canonical order as an explicit stable tie-break, within `verification.final_verification_budget` (default 5), a budget separate from the search budget and excluded from `resume_digest` and `evidence_identity`.
+
+A non-PASS fresh recheck of a candidate that passed during search is a contradiction, not a proven failure: the cached PASS is quarantined in the SQLite store (`quarantine` table), `Store.get_evaluation` refuses to return it and `Store.put_evaluation` refuses to overwrite it, and the next shortlisted candidate is tried. The report records `search.original` (the search verdict before final verification) separately from `final_verification` (budget, attempts with outcomes, contradicted orders, quarantine lifted, fallback flag, verified, selected) and from the returned result. A surviving freshly verified candidate replaces the incumbent; its cardinality is the lower bound and `OPTIMAL` survives only if that still meets the certified upper bound. If no candidate reproduces, no RC is exported, the lower bound is 0, and the status is `UNKNOWN`; a later invocation evaluates a quarantined candidate physically again and lifts the quarantine only on a fresh PASS.
+
+**Reason.** Final verification checked only the single incumbent and stopped when it failed, even when other search-verified candidates existed. Contradicted cached PASS values stayed in the evidence cache and could be replayed as certifying evidence. With the pack's `test_rco_07_fallback.py`, exact search over a three-PR repo found three passing pairs, the first fresh check returned FLAKY, and the run reported no RC; both pack tests failed on `main`.
+
+**Compatibility.** `Evaluation` and cache keys are unchanged. `VerificationConfig` gains `final_verification_budget` (additive, default 5). Reports gain `final_verification`, `search.original` and markdown gains a `## Final verification` section. `Store.put_evaluation` now returns a bool; existing callers ignore the return. A `SearchResult` built directly without `witnesses` still falls back to the incumbent. No evidence schema bump: the quarantine is per cache key and is consulted at read/write time.
+
+**Test.** `tests/test_fresh_recovery.py` (13 cases): fallback to the next witness with revised IDs/LB and separate original search verdict; reproducible equal-cardinality ordering; deterministic shortlist ranking; exact and adaptive search recording all passing witnesses; all fresh failures exporting nothing with LB 0 and UNKNOWN; smaller fallback downgrading OPTIMAL to FEASIBLE; quarantine visible in the store, refused writes, physical re-evaluation on the next invocation and lift on a fresh PASS; a contradictory recheck not converted to a proven failure; explicit final-budget exhaustion with no export; final budget changing neither evidence identity nor resume digest; coherent selected IDs/SHA/verified flag; healthy run with one final attempt and no fallback. The pack's `test_rco_07_fallback.py` passes 2/2 (both failed on `main`).

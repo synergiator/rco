@@ -54,6 +54,16 @@ CREATE TABLE IF NOT EXISTS search_progress (
     payload         TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS quarantine (
+    cache_key        TEXT PRIMARY KEY,
+    snapshot_digest  TEXT NOT NULL,
+    candidate_key    TEXT NOT NULL,
+    observed_outcome TEXT NOT NULL,
+    reason           TEXT NOT NULL,
+    payload          TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
 """
 
 
@@ -150,6 +160,8 @@ class Store:
         from rco.config import EVIDENCE_SCHEMA_VERSION
 
         with self._lock:
+            if self._is_quarantined(cache):
+                return None
             row = self._conn.execute(
                 "SELECT payload, evidence_schema_version FROM evaluations WHERE cache_key = ?",
                 (cache,),
@@ -163,10 +175,18 @@ class Store:
 
     def put_evaluation(
         self, cache: str, snapshot_digest: str, evaluation: Evaluation
-    ) -> None:
+    ) -> bool:
+        """Persist a verdict unless a fresh contradiction has quarantined its key.
+
+        Returns ``True`` when written and ``False`` when refused because the key is
+        quarantined. A quarantined key is lifted only by ``clear_quarantine`` after a fresh
+        PASS reproduces the verdict.
+        """
         from rco.config import EVIDENCE_SCHEMA_VERSION
 
         with self._lock, self._conn:
+            if self._is_quarantined(cache):
+                return False
             self._conn.execute(
                 "INSERT OR REPLACE INTO evaluations (cache_key, snapshot_digest, "
                 "candidate_key, outcome, conclusive, evidence_schema_version, payload, created_at) "
@@ -181,6 +201,70 @@ class Store:
                     json.dumps(evaluation.to_dict()),
                 ),
             )
+        return True
+
+    # -- quarantine -------------------------------------------------------------------
+
+    def _is_quarantined(self, cache: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM quarantine WHERE cache_key = ?", (cache,)
+        ).fetchone()
+        return row is not None
+
+    def is_quarantined(self, cache: str) -> bool:
+        with self._lock:
+            return self._is_quarantined(cache)
+
+    def quarantine(
+        self,
+        cache: str,
+        snapshot_digest: str,
+        evaluation: Evaluation,
+        reason: str,
+    ) -> None:
+        """Quarantine a cache key whose recorded PASS a fresh recheck contradicted.
+
+        The recorded row is kept for the audit trail but is no longer readable as evidence,
+        and no new verdict may be written for the key until the quarantine is cleared. A single
+        contradictory recheck is unresolved evidence, so quarantining never becomes a proven
+        failure of the candidate.
+        """
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO quarantine (cache_key, snapshot_digest, candidate_key, "
+                "observed_outcome, reason, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+                (
+                    cache,
+                    snapshot_digest,
+                    evaluation.candidate.key(),
+                    str(evaluation.outcome),
+                    reason,
+                    json.dumps(evaluation.to_dict()),
+                ),
+            )
+
+    def get_quarantine(self, cache: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT candidate_key, observed_outcome, reason, payload, created_at "
+                "FROM quarantine WHERE cache_key = ?",
+                (cache,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "cache_key": cache,
+            "candidate_key": row["candidate_key"],
+            "observed_outcome": row["observed_outcome"],
+            "reason": row["reason"],
+            "payload": json.loads(row["payload"]),
+            "created_at": row["created_at"],
+        }
+
+    def clear_quarantine(self, cache: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM quarantine WHERE cache_key = ?", (cache,))
 
     def count_evaluations(self, snapshot_digest: str) -> int:
         with self._lock:

@@ -79,6 +79,17 @@ recorded, or a PASS without a resolvable commit and tree, is `UNRESOLVED` and is
 it fails, `release_candidate` carries the outcome and the detail beside `verified: false`, so the
 reader can tell a failing gate from an infrastructure error.
 
+**Final verification and recovery** (ADR-023): search records every distinct passing witness, and
+final verification walks the ranked shortlist (cardinality descending, canonical tie-break) within
+`verification.final_verification_budget`, a budget separate from the search budget. A non-PASS
+fresh recheck contradicts the search PASS: the cached verdict is quarantined (unreadable and
+unwritable in the store, not converted into a proven failure), the next witness is tried, and the
+returned result is reconstructed from the candidate that actually reproduced (lower bound, status
+downgraded from `OPTIMAL` unless the bound still meets it). If none reproduces, nothing is exported,
+the lower bound is 0 and the status is `UNKNOWN`. Reports carry `search.original` and
+`final_verification` (attempts, outcomes, contradicted orders, quarantine lifted, fallback,
+exhausted, verified, selected).
+
 **Gate semantics.** `PASS` requires at least one acceptance gate (`build` or `test`). `setup`
 provisions the environment and is not an acceptance gate: a setup-only configuration is
 `UNRESOLVED` at verification time and blocks `rco inspect`, and a command that asserts the
