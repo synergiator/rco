@@ -123,7 +123,9 @@ def test_switching_provider_keeps_evidence_for_identical_commits(repo_factory, t
     candidate = snapshot.canonical_ids[:2]
 
     keys = []
-    for tag, cfg in (("local", config()), ("github", config(provider="github"))):
+    remote_cfg = config(provider="github")
+    remote_cfg.verification.allow_untrusted_local = True
+    for tag, cfg in (("local", config()), ("github", remote_cfg)):
         work_root = tmp_path / tag
         work_root.mkdir()
         with Store(tmp_path / f"{tag}.sqlite3") as store:

@@ -102,8 +102,8 @@ to a failing execution. They are planned work, not established defects. `RCO-03`
 since been reproduced and fixed, and their entries removed from this list (as are `RCO-05`,
 `RCO-06`, `RCO-10` and `RCO-12`).
 
-- `verification._base_env` returns `{**os.environ}`, so candidate code runs with the full host
-  environment (RCO-08).
+- `verification._base_env` returned `{**os.environ}`, so candidate code ran with the full host
+  environment (RCO-08). Reproduced and fixed; see `tests/test_execution_hardening.py` and ADR-024.
 - `_baseline_orders`' `low-overlap` sorts by `len(changed_files)`, which measures diff size rather
   than overlap (RCO-19).
 - `build_report` falls back to `base_evaluation.outcome` for `verification_result`, so a passing
@@ -196,7 +196,7 @@ the two that have landed marked:
 4. `RCO-11`, `RCO-15`
 5. `RCO-16`, `RCO-23`
 
-Wave 1 is complete and wave 2 is in progress (`RCO-05`, `RCO-06` and `RCO-07` done; `RCO-08`,
+Wave 1 is complete and wave 2 is in progress (`RCO-05`, `RCO-06`, `RCO-07` and `RCO-08` done;
 `RCO-13`, `RCO-14` part 2, `RCO-17`, `RCO-20` open).
 
 ## Working rules for this backlog
@@ -239,6 +239,7 @@ seam exists. Bringing them in means one module at a time, alongside the issue th
 | `RCO-05` | fixed | `tests/test_evaluation_pipeline.py` (17 cases, green; ADR-021; pack's `test_rco_05_fresh.py` 4/4 passes) |
 | `RCO-06` | fixed | `tests/test_base_attempts.py` (16 cases, green; ADR-022; pack's `test_rco_06_base.py` 6/6 passes) |
 | `RCO-07` | fixed | `tests/test_fresh_recovery.py` (13 cases, green; ADR-023; pack's `test_rco_07_fallback.py` 2/2 passes) |
+| `RCO-08` | fixed | `tests/test_execution_hardening.py` (19 cases, green; ADR-024; pack's `test_rco_08_security.py` 8/8 passes) |
 
 Each was reproduced as a failing assertion before the fix. `RCO-01` and `RCO-14` produced a
 certified bound below the true optimum; `RCO-02` keyed stored verdicts on less than the contract

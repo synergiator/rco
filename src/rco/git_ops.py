@@ -33,6 +33,52 @@ class GitError(RuntimeError):
     """A Git command failed in a way that is not a candidate conflict."""
 
 
+#: Git configuration overrides applied to every plumbing invocation. Hooks and fsmonitor are
+#: disabled on the command line so candidate-controlled or host repository configuration cannot
+#: execute a command during checkout, merge or worktree creation. Credential helpers are cleared
+#: because provider authentication happens in the provider, never through repository plumbing.
+SAFE_GIT_CONFIG = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "core.pager=cat",
+)
+
+#: Ambient Git variables stripped before plumbing runs: they let the caller redirect Git at
+#: another repository/index/object store, which is a host-configuration hazard.
+_GIT_ENV_SCRUB = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+)
+
+
+def _git_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_ENV_SCRUB}
+    for key in list(env):
+        if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            env.pop(key, None)
+    env.update(FIXED_IDENT)
+    env.update(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+    )
+    return env
+
+
 def run_git(
     args: list[str],
     cwd: str | Path,
@@ -41,11 +87,11 @@ def run_git(
     env: dict[str, str] | None = None,
     input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    full_env = {**os.environ, **FIXED_IDENT, "GIT_TERMINAL_PROMPT": "0"}
+    full_env = _git_env()
     if env:
         full_env.update(env)
     completed = subprocess.run(
-        ["git", *args],
+        ["git", *SAFE_GIT_CONFIG, *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,

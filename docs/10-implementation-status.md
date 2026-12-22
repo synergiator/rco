@@ -99,6 +99,19 @@ configuration validation. Reports carry `coverage` (which categories actually ex
 from the recorded steps) and `coverage_level`; `rco inspect --json` has a `gates` block that
 agrees with the report's readiness.
 
+**Execution hardening** (ADR-024): local execution assumes trusted PRs. A remote provider
+snapshot is refused on the local backend before any gate runs unless
+`verification.allow_untrusted_local: true` is set (the container backend is the isolated option);
+`rco inspect` reports the same condition as blocking. Candidate processes inherit only an
+allowlisted runtime environment (`PATH`, locale and `TZ`) plus declared `verification.env`;
+provider tokens, SSH agents, cloud credentials, container sockets and `HOME` are dropped,
+secret-named configured values are refused in untrusted mode and redacted from log tails.
+Containers run read-only with a `noexec,nosuid,nodev` `/tmp` tmpfs, non-root user, dropped
+capabilities, `no-new-privileges`, resource limits, no network by default and only the candidate
+worktree mounted. Git plumbing disables hooks, fsmonitor and credential helpers and ignores
+user/system Git configuration. Ordinary Docker isolation is not a hostile-code boundary and PRs
+can modify the tests the gates run; both limits are documented in `docs/04-verification.md`.
+
 **Evidence identity.** A stored verdict is keyed on the whole verification contract -- snapshot,
 ordered candidate, ordering policy, verification policy, backend, gate commands, effective
 environment, attempts, timeout, CPU and memory limits, network, image identity and the evidence
@@ -141,16 +154,19 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **252 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
+Test suite: **567 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
 real-Git integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container
 backend (`test_container.py`, skipped without an engine), property tests against the exhaustive
 reference (`test_properties.py`), the provider seam (`test_providers.py`), the CP-SAT bound
-(`test_solver.py`) and GitHub ingestion (`test_github_provider.py`). The single skip is the
-live-network test, which is opt-in via `RCO_NETWORK=1`.
+(`test_solver.py`), GitHub ingestion (`test_github_provider.py`) and the review-pack regression
+suites (`test_evidence_identity.py`, `test_prefix_identity.py`, `test_failure_classification.py`,
+`test_gate_semantics.py`, `test_budget_ledger.py`, `test_evaluation_pipeline.py`,
+`test_base_attempts.py`, `test_fresh_recovery.py`, `test_execution_hardening.py`). The single skip
+is the live-network test, which is opt-in via `RCO_NETWORK=1`.
 
 ```
 $ uv run pytest -q
-252 passed, 1 skipped in 124.00s
+567 passed, 1 skipped in 153.80s (0:02:33)
 
 $ uv run ruff check .
 All checks passed!
