@@ -499,6 +499,44 @@ class SearchResult:
     notes: list[str] = field(default_factory=list)
     proofs: list[dict[str, Any]] = field(default_factory=list)
     bound: BoundAssessment | None = None
+    #: Every distinct passing ordered candidate the search observed, in observation order.
+    #: Final verification walks these ranked, so a contradicted incumbent has fallbacks.
+    witnesses: list[Evaluation] = field(default_factory=list)
+
+    def note_witness(self, evaluation: Evaluation) -> None:
+        """Record a passing observation once, by ordered identity."""
+        if not evaluation.passed:
+            return
+        order = tuple(evaluation.candidate.ordered_ids)
+        if any(tuple(item.candidate.ordered_ids) == order for item in self.witnesses):
+            return
+        self.witnesses.append(evaluation)
+
+    def ranked_witnesses(self, canonical: Sequence[str]) -> list[Evaluation]:
+        """Deterministic ranked shortlist: cardinality descending, then canonical order.
+
+        The adopted incumbent is always present, even when a caller constructed a result
+        without going through ``adopt``.
+        """
+        rank = {pr_id: index for index, pr_id in enumerate(canonical)}
+        pool = list(self.witnesses)
+        if self.incumbent is not None:
+            incumbent_order = tuple(self.incumbent.candidate.ordered_ids)
+            if not any(tuple(item.candidate.ordered_ids) == incumbent_order for item in pool):
+                pool.insert(0, self.incumbent)
+        unique: dict[tuple[str, ...], Evaluation] = {}
+        for item in pool:
+            unique.setdefault(tuple(item.candidate.ordered_ids), item)
+
+        def key(item: Evaluation) -> tuple:
+            order = tuple(item.candidate.ordered_ids)
+            return (
+                -len(order),
+                tuple(rank.get(pr_id, len(rank)) for pr_id in order),
+                order,
+            )
+
+        return sorted(unique.values(), key=key)
 
     def adopt(self, evaluation: Evaluation) -> bool:
         """Record a verified incumbent if it is larger than the current one.
@@ -515,6 +553,7 @@ class SearchResult:
             return False
         self.incumbent = evaluation
         self.lower_bound = size
+        self.note_witness(evaluation)
         return True
 
     @property
@@ -737,6 +776,8 @@ def parallel_prefetch(
             if outcome is None:
                 break
             outcomes.append(outcome)
+            if result is not None and outcome.passed:
+                result.note_witness(outcome)
         return outcomes
     granted = ledger.reserve_batch(len(selected))
     selected = selected[:granted]
@@ -749,6 +790,10 @@ def parallel_prefetch(
         )
     for outcome in outcomes:
         ledger.record(outcome)
+        if result is not None and outcome.passed:
+            # A level batch may observe several passing candidates before the caller stops at
+            # the first one. Every observed PASS is a final-verification fallback.
+            result.note_witness(outcome)
     return outcomes
 
 
@@ -871,6 +916,7 @@ def exhaustive_search(
             result.deadline_reached = ledger.deadline_reached()
         for probe in probes:
             if probe.passed:
+                result.note_witness(probe)
                 result.adopt(probe)
                 upper = max(open_size, interrupted_size)
                 if upper > size:
@@ -1155,6 +1201,10 @@ def adaptive_search(
             evaluation = inner_evaluate(order)
         # Identity is enforced at the ``parallel_prefetch`` boundary, which every search path
         # funnels through, so the order recorded here is the order that was asked about.
+        if evaluation.passed:
+            # Every passing observation is a candidate for final verification, not only the
+            # incumbent: if the incumbent is contradicted a smaller verified witness may hold.
+            result.note_witness(evaluation)
         calls.append((tuple(order), evaluation.outcome, evaluation.from_cache))
         evaluated_sets.add(frozenset(order))
         observations.append(

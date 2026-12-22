@@ -67,7 +67,10 @@ def test_budget_exhausted_run_persists_search_progress(repo_factory, tmp_path):
     assert progress is not None, "a budget-exhausted run must persist its search progress"
     assert progress["evaluations_spent"] == result.evaluations
     assert progress["phase"], "the checkpoint must name the phase the run stopped in"
-    assert progress["lower_bound"] == result.lower_bound
+    # The checkpoint records where the search stopped; final verification may subsequently
+    # revise the verified lower bound from the ranked shortlist (RCO-07).
+    assert progress["lower_bound"] == report["search"]["original"]["lower_bound"]
+    assert progress["lower_bound"] <= result.lower_bound == report["search"]["lower_bound"]
 
 
 def test_finished_run_clears_its_checkpoint(repo_factory, tmp_path):

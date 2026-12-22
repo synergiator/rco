@@ -211,7 +211,11 @@ def test_prefix_passing_in_search_but_failing_fresh_blocks_the_export(
         output_dir=tmp_path / "out",
     )
 
-    assert result.status is Status.OPTIMAL, "search accepted every prefix before the fresh check"
+    # Search accepted every prefix before the fresh check; the contradiction downgrades the
+    # verdict rather than exporting an older claim (RCO-07).
+    assert report["search"]["original"]["status"] == str(Status.OPTIMAL)
+    assert result.status is Status.UNKNOWN
+    assert result.lower_bound == 0
     assert report["selected_prs"] == ["1", "2", "3"]
     rc = report["release_candidate"]
     assert rc["verified"] is False
