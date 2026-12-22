@@ -123,10 +123,12 @@ Where they differ, they differ explicitly:
 - Base verification honours the same attempt aggregation as candidates, and a base that does not pass
   every attempt blocks optimisation. There is no repair mode.
 
-**Implication here.** `_fresh_verification` re-integrates from base but verifies only the final state,
-never the prefixes, so under `incremental` the export gate is weaker than the search (RCO-05), and
-`verify_base` ignores `verification.attempts` (RCO-06). Both are the same defect: a caller that
-reimplemented instead of parameterising.
+**Implication here.** `_fresh_verification` re-integrated from base but verified only the final
+state, so under `incremental` the export gate was weaker than the search; it is now a thin wrapper
+over the same `evaluate_candidate` pipeline search uses, with an explicit tree-agreement check and
+a separate allocator namespace (RCO-05, ADR-021). `verify_base` still ignores
+`verification.attempts` (RCO-06): the same defect, a caller that reimplemented instead of
+parameterising.
 
 ## 6. The trust boundary is declared, and untrusted work is opt-in
 

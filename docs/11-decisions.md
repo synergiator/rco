@@ -611,3 +611,51 @@ replacement is prevented; cache hits and replays are counted separately and sum 
 the exact-mode budget stop writes no checkpoint; `--max-evaluations 0` is rejected. The pack's
 `test_rco_12_budget.py` passes in full (20 cases) against this implementation; 19 of its 20
 failed on the pre-fix tree.
+
+
+---
+
+## ADR-021 — Search and final verification are one evaluation pipeline
+
+**Decision.** `evaluate_candidate` is the only implementation of "integrate and verify one ordered
+candidate". It takes the requested order, pinned snapshot, verification policy, attempt count and a
+`WorktreeAllocator`, integrates from the pinned base, and under `incremental` verifies every
+intermediate prefix in order before the final state in *every* attempt (`final` verifies only the
+final state). Differing outcomes across attempts are `FLAKY`. The classification rules from
+ADR-018 and the prefix identity from ADR-017 live in one place, `_evaluate_attempt`.
+
+`CandidateEvaluator._evaluate_fresh` calls the pipeline and keeps its cache wrapper; final
+verification (`_fresh_verification`) calls the pipeline directly and holds no store reference, so a
+cached verdict is bypassed by construction. `_fresh_verification` stays a separate function so it
+remains the monkeypatch seam tests use, and each path gets its own allocator namespace
+(`fresh-cand-NNNNN` versus `cand-NNNNN` / `prefix-NNNNN`) so retained worktrees never collide.
+
+**Fresh PASS must be exportable and reproducible.** A PASS without a resolvable commit and tree is
+`UNRESOLVED`. When the searched candidate's integration tree is known (`Evaluation.tree_sha`), a
+fresh PASS whose tree differs is `UNRESOLVED` with both trees in the detail; the run reports the
+candidate as unverified and exports nothing. A different tree means the verified commit is not the
+commit the search tested.
+
+**Reason.** `_fresh_verification` re-implemented integration and gate execution and verified only
+the final state. Under `incremental` the export gate was weaker than the search: a candidate whose
+prefix failed during search could pass the fresh check on the final state alone (reproduced with a
+spy verifier: fresh saw `[3, 3]` instead of `[1, 2, 3, 1, 2, 3]`, and a failing prefix returned
+`PASS`). The second implementation had already had to be patched separately for `attempts` and the
+typed merge status from ADR-018, which is how the drift shows.
+
+**Compatibility.** `Evaluation` shape unchanged. Worktree directory names gain their kind
+(`cand-00001`, `prefix-00001`, `fresh-cand-00001`); nothing in the public contract depends on the
+names, and `retain_worktree` still keeps them. The fresh-path note when verification fails reads
+"fresh re-verification did not pass (outcome X)" rather than claiming a cached PASS was not
+reproduced. No schema bump: evidence identity and cache key are unchanged.
+
+**Test.** `tests/test_evaluation_pipeline.py` (17 cases): fresh verifies `[3,3]` under final and
+`[1,2,3,1,2,3]` under incremental across two attempts; fresh and search classify one candidate
+identically on outcome, prefix, tree, commit and merge states; a failing fresh prefix is a failure
+even when the final state would pass and blocks the export end to end while search was `OPTIMAL`; a
+cached PASS is not substituted (fresh paths named `fresh-*`, created from the base SHA, while the
+search reports cache hits); a failed fresh check with a cached PASS still fails; a differing tree
+is `UNRESOLVED` and blocks export; healthy runs agree on tree and commit; disagreeing fresh
+attempts are `FLAKY` and never export; a PASS without commit/tree is `UNRESOLVED`; allocator paths
+are unique and the two paths do not share directories. The pack's `test_rco_05_fresh.py` passes
+4/4 (2 failed on the pre-fix tree).

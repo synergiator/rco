@@ -99,14 +99,12 @@ twice. The bound is below the true optimum.
 
 These were checked against the current source and are consistent with the pack, but were not driven
 to a failing execution. They are planned work, not established defects. `RCO-03` and `RCO-04` have
-since been reproduced and fixed, and their entries removed from this list (as are `RCO-10` and
-`RCO-12`).
+since been reproduced and fixed, and their entries removed from this list (as are `RCO-05`,
+`RCO-10` and `RCO-12`).
 
 - `verification._base_env` returns `{**os.environ}`, so candidate code runs with the full host
   environment (RCO-08).
 - `verify_base` calls `verifier.verify` once and ignores `verification.attempts` (RCO-06).
-- `_fresh_verification` re-integrates from base but verifies only the final state, never
-  incremental prefixes (RCO-05).
 - `_baseline_orders`' `low-overlap` sorts by `len(changed_files)`, which measures diff size rather
   than overlap (RCO-19).
 - `build_report` falls back to `base_evaluation.outcome` for `verification_result`, so a passing
@@ -199,8 +197,8 @@ the two that have landed marked:
 4. `RCO-11`, `RCO-15`
 5. `RCO-16`, `RCO-23`
 
-Wave 1 is complete; wave 2 is open (`RCO-05`, `RCO-08`, `RCO-13`, `RCO-14` part 2, `RCO-17`,
-`RCO-20`).
+Wave 1 is complete and wave 2 is in progress (`RCO-05` done; `RCO-08`, `RCO-13`, `RCO-14` part 2,
+`RCO-17`, `RCO-20` open).
 
 ## Working rules for this backlog
 
@@ -239,6 +237,7 @@ seam exists. Bringing them in means one module at a time, alongside the issue th
 | `RCO-04` | fixed | `tests/test_failure_classification.py` (35 cases, green; ADR-018) |
 | `RCO-10` | fixed | `tests/test_gate_semantics.py` (17 cases, green; ADR-019) |
 | `RCO-12` | fixed | `tests/test_budget_ledger.py` (50 cases, green; ADR-020; pack's `test_rco_12_budget.py` 20/20 passes) |
+| `RCO-05` | fixed | `tests/test_evaluation_pipeline.py` (17 cases, green; ADR-021; pack's `test_rco_05_fresh.py` 4/4 passes) |
 
 Each was reproduced as a failing assertion before the fix. `RCO-01` and `RCO-14` produced a
 certified bound below the true optimum; `RCO-02` keyed stored verdicts on less than the contract
@@ -251,6 +250,8 @@ and ADR-018 (a conclusive failure requires positive, candidate-specific evidence
 [`11-decisions.md`](11-decisions.md). `RCO-10` turned a provisioning step into a verified
 candidate; it is ADR-019 (an acceptance gate is required for `PASS`). `RCO-12` let the budget
 overshoot and exact mode ignore it; it is ADR-020 (one ledger reserves every evaluation).
+`RCO-05` left the fresh gate weaker than the search under `incremental`; it is ADR-021 (one
+evaluation pipeline for search and final verification).
 
 The implementations are not the pack's files. The pack ships no licence, so its tests are treated as
 a specification of behaviour and re-implemented against this repository's models and conventions.
