@@ -63,10 +63,15 @@ container-engine error (a local gate may return 125 as its own verdict), and 137
 `UNRESOLVED` because a SIGKILL is not proof of OOM: on the container backend `--rm` removes
 the container so the engine's OOM flag cannot be read afterwards, and on the local backend a
 host OOM-kill and an external kill look the same.
-The fresh re-verification that gates the export uses the same attempt loop and the same
-classification, so a flaky gate is `FLAKY` in both places rather than passing the final check by
-luck. When it fails, `release_candidate` carries the outcome and the detail beside
-`verified: false`, so the reader can tell a failing gate from an infrastructure error.
+The fresh re-verification that gates the export is the same `evaluate_candidate` pipeline search
+uses (ADR-021): it re-integrates from the pinned base, enforces the same policy in every attempt
+(every prefix under `incremental`, the final state only under `final`), and shares the attempt loop
+and classification, so a flaky gate is `FLAKY` in both places and a failing prefix blocks the
+export even when the final state would pass. It calls the pipeline directly with no store, so a
+cached verdict cannot substitute for it. A fresh PASS whose tree differs from the tree search
+recorded, or a PASS without a resolvable commit and tree, is `UNRESOLVED` and is not exported. When
+it fails, `release_candidate` carries the outcome and the detail beside `verified: false`, so the
+reader can tell a failing gate from an infrastructure error.
 
 **Gate semantics.** `PASS` requires at least one acceptance gate (`build` or `test`). `setup`
 provisions the environment and is not an acceptance gate: a setup-only configuration is

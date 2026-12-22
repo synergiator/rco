@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -36,6 +37,238 @@ class EvaluatorStats:
     durations_ms: list[int] = field(default_factory=list)
 
 
+class WorktreeAllocator:
+    """Hands out unique detached-worktree paths for one evaluation pipeline.
+
+    ``git worktree add/remove`` mutate shared repository state, and parallel candidates must
+    never collide on a directory. Every candidate attempt and every incremental prefix gets its
+    own path from here, in both search and final independent verification.
+    """
+
+    def __init__(self, work_root: Path, *, namespace: str = "") -> None:
+        self.work_root = Path(work_root)
+        self.namespace = namespace
+        self._lock = threading.Lock()
+        self._seq = 0
+
+    def allocate(self, kind: str) -> Path:
+        with self._lock:
+            self._seq += 1
+            return self.work_root / f"{self.namespace}{kind}-{self._seq:05d}"
+
+
+def _evaluate_attempt(
+    *,
+    candidate: tuple[str, ...],
+    worktree: Path,
+    attempt: int,
+    order_pairs: tuple[tuple[str, str], ...],
+    config: RunConfig,
+    verifier: Verifier,
+    allocator: WorktreeAllocator,
+    repo: Path,
+    snapshot: Snapshot,
+    stats: EvaluatorStats | None,
+) -> Evaluation:
+    """Integrate and verify one attempt of one requested ordered candidate.
+
+    The only policy implementation: every attempt starts from the pinned base, integrates the
+    full order, and under ``incremental`` verifies every intermediate prefix in order before the
+    final state. Under ``final`` only the final state is verified. The outcome classification is
+    shared by search and final verification because both call this function.
+    """
+    integration = git_ops.integrate(repo, worktree, snapshot.base_sha, order_pairs)
+    if stats is not None:
+        stats.git_merges += len(integration.states)
+    merge_states = tuple(state.to_dict() for state in integration.states)
+    if not integration.ok:
+        # Only positive conflict evidence makes this MERGE_CONFLICT, which is one of the
+        # outcomes allowed to inform a proof. An integration error is inconclusive.
+        outcome = (
+            Outcome.MERGE_CONFLICT
+            if integration.status is git_ops.IntegrationStatus.CONFLICT
+            else Outcome.INFRASTRUCTURE_FAILURE
+        )
+        return Evaluation(
+            candidate=Candidate(candidate),
+            outcome=outcome,
+            duration_ms=0,
+            attempt=attempt,
+            merge_states=merge_states,
+            tree_sha=integration.tree_sha,
+            result_sha=integration.head_sha,
+            detail=integration.detail,
+        )
+
+    # Incremental policy additionally requires every *intermediate* prefix to pass the gates.
+    # The final state is verified once, below, on the candidate's own worktree.
+    if config.verification.policy is VerificationPolicy.INCREMENTAL:
+        prefix_ids: list[str] = []
+        for state in integration.states[:-1]:
+            prefix_ids.append(str(state.pr_id))
+            if not state.commit:
+                return Evaluation(
+                    candidate=Candidate(candidate),
+                    outcome=Outcome.INFRASTRUCTURE_FAILURE,
+                    duration_ms=0,
+                    attempt=attempt,
+                    merge_states=merge_states,
+                    tree_sha=state.tree,
+                    result_sha=state.commit,
+                    detail=(
+                        f"incremental policy: prefix {tuple(prefix_ids)} at step "
+                        f"{state.step} has no resolvable commit; the prefix cannot be verified"
+                    ),
+                    failed_prefix=tuple(prefix_ids),
+                    failed_prefix_step=state.step,
+                )
+            prefix_worktree = allocator.allocate("prefix")
+            if prefix_worktree.exists():
+                git_ops.remove_worktree(repo, prefix_worktree)
+            git_ops.create_worktree(repo, str(state.commit), prefix_worktree)
+            try:
+                gate = verifier.verify(prefix_worktree)
+            finally:
+                git_ops.remove_worktree(repo, prefix_worktree)
+            if stats is not None:
+                stats.test_executions += len(gate.steps)
+            if gate.outcome is not Outcome.PASS:
+                # The candidate stays the requested order; the failing prefix is separate
+                # evidence with its own tree, so nothing downstream thinks (1,2) was asked
+                # about when (1,2,3) was.
+                return Evaluation(
+                    candidate=Candidate(candidate),
+                    outcome=gate.outcome,
+                    duration_ms=gate.duration_ms,
+                    attempt=attempt,
+                    merge_states=merge_states,
+                    steps=gate.steps,
+                    tree_sha=state.tree,
+                    result_sha=state.commit,
+                    detail=(
+                        f"incremental policy: prefix {tuple(prefix_ids)} at step "
+                        f"{state.step} failed: {gate.detail}"
+                    ),
+                    failed_prefix=tuple(prefix_ids),
+                    failed_prefix_step=state.step,
+                )
+
+    gate = verifier.verify(worktree)
+    if stats is not None:
+        stats.test_executions += len(gate.steps)
+    return Evaluation(
+        candidate=Candidate(candidate),
+        outcome=gate.outcome,
+        duration_ms=gate.duration_ms,
+        attempt=attempt,
+        merge_states=merge_states,
+        steps=gate.steps,
+        tree_sha=integration.tree_sha,
+        result_sha=integration.head_sha,
+        detail=gate.detail,
+    )
+
+
+def evaluate_candidate(
+    *,
+    repo: Path,
+    snapshot: Snapshot,
+    config: RunConfig,
+    verifier: Verifier,
+    allocator: WorktreeAllocator,
+    order: tuple[str, ...],
+    expected_tree: str | None = None,
+    keep_worktrees: bool | None = None,
+    stats: EvaluatorStats | None = None,
+) -> Evaluation:
+    """The single evaluation pipeline for search and final independent verification.
+
+    Takes the requested order, pinned snapshot, verification policy, attempt count and a
+    ``WorktreeAllocator``. Nothing here reads or writes the evidence cache: search wraps this in
+    ``CandidateEvaluator`` (which owns the cache), and final verification calls it directly, so
+    both paths integrate from the pinned base and enforce exactly the same policy. Under
+    ``incremental`` every prefix and the final state are verified in every attempt; under
+    ``final`` only the final state is verified in every attempt. Differing outcomes across
+    attempts are ``FLAKY``.
+
+    ``expected_tree`` is the integration tree recorded for the candidate during search, when one
+    is available. A fresh ``PASS`` whose tree differs from it is classified ``UNRESOLVED``: the
+    verified commit is not the commit that was searched, so it must not be exported.
+    """
+    order = tuple(order)
+    keep = config.verification.retain_worktree if keep_worktrees is None else keep_worktrees
+    by_id = snapshot.by_id
+    order_pairs = tuple((pr_id, by_id[pr_id].sha) for pr_id in order)
+    attempts = config.verification.attempts
+    outcomes: list[Evaluation] = []
+
+    for attempt in range(1, attempts + 1):
+        worktree = allocator.allocate("cand")
+        if worktree.exists():
+            git_ops.remove_worktree(repo, worktree)
+        git_ops.create_worktree(repo, snapshot.base_sha, worktree)
+        try:
+            current = _evaluate_attempt(
+                candidate=order,
+                worktree=worktree,
+                attempt=attempt,
+                order_pairs=order_pairs,
+                config=config,
+                verifier=verifier,
+                allocator=allocator,
+                repo=repo,
+                snapshot=snapshot,
+                stats=stats,
+            )
+        finally:
+            if not keep:
+                git_ops.remove_worktree(repo, worktree)
+        if current.outcome is Outcome.PASS and not (current.result_sha and current.tree_sha):
+            # Export needs a commit and a tree to point at; a PASS without both provable is
+            # unresolved rather than a release candidate.
+            current = replace(
+                current,
+                outcome=Outcome.UNRESOLVED,
+                detail=(
+                    "verification returned PASS without a resolvable commit and tree "
+                    f"(commit={current.result_sha or 'missing'}, "
+                    f"tree={current.tree_sha or 'missing'}); the result cannot be exported"
+                ),
+            )
+        if (
+            expected_tree is not None
+            and current.outcome is Outcome.PASS
+            and current.tree_sha != expected_tree
+        ):
+            current = replace(
+                current,
+                outcome=Outcome.UNRESOLVED,
+                detail=(
+                    f"fresh verification produced tree {current.tree_sha or 'unknown'} but "
+                    "search recorded tree "
+                    f"{expected_tree}; the verified commit is not the commit that was "
+                    "searched, so the result is unresolved and cannot be exported"
+                ),
+            )
+        outcomes.append(current)
+
+    last = outcomes[-1]
+    if len({str(item.outcome) for item in outcomes}) > 1:
+        return Evaluation(
+            candidate=last.candidate,
+            outcome=Outcome.FLAKY,
+            duration_ms=last.duration_ms,
+            attempt=len(outcomes),
+            merge_states=last.merge_states,
+            steps=last.steps,
+            detail=(
+                f"inconsistent outcomes across {len(outcomes)} attempts: "
+                f"{[str(item) for item in outcomes]}"
+            ),
+        )
+    return last
+
+
 class CandidateEvaluator:
     """Integrate and verify one ordered candidate, with a scoped evidence cache."""
 
@@ -58,7 +291,7 @@ class CandidateEvaluator:
         self.keep_worktrees = keep_worktrees
         self.snapshot_digest = snapshot.snapshot_digest()
         self.stats = EvaluatorStats()
-        self._seq = 0
+        self._allocator = WorktreeAllocator(work_root)
 
     # -- cache ------------------------------------------------------------------------
 
@@ -107,120 +340,17 @@ class CandidateEvaluator:
         return evaluation
 
     def _evaluate_fresh(self, candidate: tuple[str, ...]) -> Evaluation:
-        self._seq += 1
-        name = f"cand-{self._seq:05d}-{abs(hash(candidate)) % 100000:05d}"
-        worktree = self.work_root / name
-        attempts = self.config.verification.attempts
-        outcomes: list[Outcome] = []
-        last: Evaluation | None = None
-
-        # ``attempts > 1`` is an explicit request for flakiness detection, so every attempt is
-        # executed and a disagreement is classified as FLAKY instead of a verdict.
-        for attempt in range(1, attempts + 1):
-            if worktree.exists():
-                git_ops.remove_worktree(self.repo, worktree)
-            git_ops.create_worktree(self.repo, self.snapshot.base_sha, worktree)
-            try:
-                current = self._evaluate_attempt(candidate, worktree, attempt)
-            finally:
-                if not self.keep_worktrees:
-                    git_ops.remove_worktree(self.repo, worktree)
-            last = current
-            outcomes.append(current.outcome)
-
-        assert last is not None
-        if len(set(outcomes)) > 1:
-            return Evaluation(
-                candidate=last.candidate,
-                outcome=Outcome.FLAKY,
-                duration_ms=last.duration_ms,
-                attempt=len(outcomes),
-                merge_states=last.merge_states,
-                steps=last.steps,
-                detail=(
-                    f"inconsistent outcomes across {len(outcomes)} attempts: "
-                    f"{[str(item) for item in outcomes]}"
-                ),
-            )
-        return last
-
-    def _evaluate_attempt(
-        self, candidate: tuple[str, ...], worktree: Path, attempt: int
-    ) -> Evaluation:
-        by_id = self.snapshot.by_id
-        order = tuple((pr_id, by_id[pr_id].sha) for pr_id in candidate)
-        integration = git_ops.integrate(
-            self.repo, worktree, self.snapshot.base_sha, order
-        )
-        self.stats.git_merges += len(integration.states)
-        merge_states = tuple(state.to_dict() for state in integration.states)
-        if not integration.ok:
-            # Only positive conflict evidence makes this MERGE_CONFLICT, which is one of the
-            # outcomes allowed to inform a proof. An integration error is inconclusive.
-            outcome = (
-                Outcome.MERGE_CONFLICT
-                if integration.status is git_ops.IntegrationStatus.CONFLICT
-                else Outcome.INFRASTRUCTURE_FAILURE
-            )
-            return Evaluation(
-                candidate=Candidate(candidate),
-                outcome=outcome,
-                duration_ms=0,
-                attempt=attempt,
-                merge_states=merge_states,
-                tree_sha=integration.tree_sha,
-                result_sha=integration.head_sha,
-                detail=integration.detail,
-            )
-
-        # Incremental policy additionally requires every *intermediate* prefix to pass the gates.
-        # The final state is verified once, below, on the candidate's own worktree.
-        if self.config.verification.policy is VerificationPolicy.INCREMENTAL:
-            prefix_ids: list[str] = []
-            for state in integration.states[:-1]:
-                prefix_ids.append(str(state.pr_id))
-                prefix_worktree = worktree.parent / f"{worktree.name}-prefix-{state.step}"
-                if prefix_worktree.exists():
-                    git_ops.remove_worktree(self.repo, prefix_worktree)
-                git_ops.create_worktree(self.repo, str(state.commit), prefix_worktree)
-                try:
-                    gate = self.verifier.verify(prefix_worktree)
-                finally:
-                    git_ops.remove_worktree(self.repo, prefix_worktree)
-                self.stats.test_executions += len(gate.steps)
-                if gate.outcome is not Outcome.PASS:
-                    # The candidate stays the requested order; the failing prefix is separate
-                    # evidence with its own tree, so nothing downstream thinks (1,2) was asked
-                    # about when (1,2,3) was.
-                    return Evaluation(
-                        candidate=Candidate(candidate),
-                        outcome=gate.outcome,
-                        duration_ms=gate.duration_ms,
-                        attempt=attempt,
-                        merge_states=merge_states,
-                        steps=gate.steps,
-                        tree_sha=state.tree,
-                        result_sha=state.commit,
-                        detail=(
-                            f"incremental policy: prefix {tuple(prefix_ids)} at step "
-                            f"{state.step} failed: {gate.detail}"
-                        ),
-                        failed_prefix=tuple(prefix_ids),
-                        failed_prefix_step=state.step,
-                    )
-
-        gate = self.verifier.verify(worktree)
-        self.stats.test_executions += len(gate.steps)
-        return Evaluation(
-            candidate=Candidate(candidate),
-            outcome=gate.outcome,
-            duration_ms=gate.duration_ms,
-            attempt=attempt,
-            merge_states=merge_states,
-            steps=gate.steps,
-            tree_sha=integration.tree_sha,
-            result_sha=integration.head_sha,
-            detail=gate.detail,
+        # Cache-independent evaluation of one candidate: the same pipeline final verification
+        # uses, so a verdict recorded during search cannot have been produced by a laxer policy.
+        return evaluate_candidate(
+            repo=self.repo,
+            snapshot=self.snapshot,
+            config=self.config,
+            verifier=self.verifier,
+            allocator=self._allocator,
+            order=candidate,
+            keep_worktrees=self.keep_worktrees,
+            stats=self.stats,
         )
 
 
@@ -862,8 +992,9 @@ def run_optimize(
             verifier=verifier,
             work_root=work_root,
             order=selected_order,
+            expected_tree=result.incumbent.tree_sha,
+            stats=inner.stats,
         )
-        inner.stats.test_executions += len(fresh.steps)
         if fresh.outcome is Outcome.PASS and fresh.result_sha:
             exported_ref = git_ops.export_ref(
                 repo, f"verified/{snapshot.base_sha[:8]}-{len(selected_order)}prs",
@@ -872,8 +1003,8 @@ def run_optimize(
             inner.store.put_evaluation(key, inner.snapshot_digest, fresh)
         else:
             result.notes.append(
-                "fresh re-verification did not reproduce the cached PASS; the candidate is "
-                "reported as unverified"
+                "fresh re-verification did not pass "
+                f"(outcome {fresh.outcome}); the candidate is reported as unverified"
             )
 
     relations = Relations.from_config(config.optimization.relations, snapshot.canonical_ids)
@@ -944,79 +1075,30 @@ def _fresh_verification(
     verifier: Verifier,
     work_root: Path,
     order: tuple[str, ...],
+    expected_tree: str | None = None,
+    stats: EvaluatorStats | None = None,
 ) -> Evaluation:
-    """Re-integrate and re-verify the selected candidate outside the evidence cache.
+    """Independent re-verification of the selected candidate, outside the evidence cache.
 
-    The declared ``attempts`` are honoured here too: exporting a candidate that would have been
-    classified FLAKY during search would defeat the point of the fresh check.
+    A thin wrapper over the same ``evaluate_candidate`` pipeline search uses: it integrates from
+    the pinned base ``verification.attempts`` times and enforces the declared policy in every
+    attempt (every prefix and the final state under ``incremental``, the final state under
+    ``final``). Because it is a separate function object it stays a monkeypatch seam for tests,
+    and because it shares the pipeline there is no second policy implementation to drift.
+
+    ``expected_tree`` is the integration tree search recorded for the candidate; a fresh PASS
+    with a different tree is ``UNRESOLVED`` rather than a verified release candidate.
     """
-    worktree = work_root / "fresh"
-    by_id = snapshot.by_id
-    order_pairs = tuple((pr, by_id[pr].sha) for pr in order)
-    outcomes: list[Evaluation] = []
-
-    for attempt in range(1, config.verification.attempts + 1):
-        if worktree.exists():
-            git_ops.remove_worktree(repo, worktree)
-        git_ops.create_worktree(repo, snapshot.base_sha, worktree)
-        try:
-            integration = git_ops.integrate(repo, worktree, snapshot.base_sha, order_pairs)
-            if not integration.ok:
-                fresh_outcome = (
-                    Outcome.MERGE_CONFLICT
-                    if integration.status is git_ops.IntegrationStatus.CONFLICT
-                    else Outcome.INFRASTRUCTURE_FAILURE
-                )
-                outcomes.append(
-                    Evaluation(
-                        candidate=Candidate(order),
-                        outcome=fresh_outcome,
-                        duration_ms=0,
-                        attempt=attempt,
-                        merge_states=tuple(
-                            state.to_dict() for state in integration.states
-                        ),
-                        detail=(
-                            "fresh verification could not reproduce the merge"
-                            if fresh_outcome is Outcome.MERGE_CONFLICT
-                            else integration.detail
-                        ),
-                    )
-                )
-                continue
-            gate = verifier.verify(worktree)
-            outcomes.append(
-                Evaluation(
-                    candidate=Candidate(order),
-                    outcome=gate.outcome,
-                    duration_ms=gate.duration_ms,
-                    attempt=attempt,
-                    merge_states=tuple(state.to_dict() for state in integration.states),
-                    steps=gate.steps,
-                    tree_sha=integration.tree_sha,
-                    result_sha=integration.head_sha,
-                    detail=gate.detail,
-                )
-            )
-        finally:
-            if not config.verification.retain_worktree:
-                git_ops.remove_worktree(repo, worktree)
-
-    last = outcomes[-1]
-    if len({str(item.outcome) for item in outcomes}) > 1:
-        return Evaluation(
-            candidate=last.candidate,
-            outcome=Outcome.FLAKY,
-            duration_ms=last.duration_ms,
-            attempt=len(outcomes),
-            merge_states=last.merge_states,
-            steps=last.steps,
-            detail=(
-                "fresh re-verification is inconsistent across "
-                f"{len(outcomes)} attempts: {[str(item.outcome) for item in outcomes]}"
-            ),
-        )
-    return last
+    return evaluate_candidate(
+        repo=repo,
+        snapshot=snapshot,
+        config=config,
+        verifier=verifier,
+        allocator=WorktreeAllocator(work_root, namespace="fresh-"),
+        order=order,
+        expected_tree=expected_tree,
+        stats=stats,
+    )
 
 
 def _write_report_files(report: dict[str, Any], output_dir: Path) -> None:
