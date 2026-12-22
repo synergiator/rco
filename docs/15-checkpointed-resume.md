@@ -76,21 +76,16 @@ questions about a different candidate set (ADR-013).
 
 Interactions demo fixture, `mode: budgeted`, `ordering: canonical`, `workers: 1`:
 
-| run | evaluations | replayed | executed | status | selected | wall clock |
-| --- | --- | --- | --- | --- | --- | --- |
-| budget 12 | 14 | 0 | 14 | `BUDGET_EXHAUSTED` | `1, 3, 10` | 2.1 s |
-| resume to 24 | 26 | 14 | 12 | `BUDGET_EXHAUSTED` | `1, 3, 9, 10` | 0.8 s |
-| uninterrupted 24 | 26 | 0 | 26 | `BUDGET_EXHAUSTED` | `1, 3, 9, 10` | 2.2 s |
+| run | logical | physical | cache | replayed | status | selected | wall clock |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| budget 12 | 12 | 9 | 3 | 0 | `BUDGET_EXHAUSTED` | `1, 3` | 1.7 s |
+| resume to 24 | 24 | 5 | 7 | 12 | `BUDGET_EXHAUSTED` | `1, 3, 9, 10` | 1.2 s |
+| uninterrupted 24 | 24 | 14 | 10 | 0 | `BUDGET_EXHAUSTED` | `1, 3, 9, 10` | 2.3 s |
 
-The split run and the uninterrupted run agree on selected set, status and evaluation count. The
-resumed invocation cost 0.8 s against 2.2 s for the whole run, because 14 of its 26 evaluations were
-answered from the checkpoint.
-
-The 14 against a budget of 12 is a separate, pre-existing defect: `greedy_prefix_search` takes no
-budget parameter and walks a whole order, so a run can overshoot. It is recorded as limitation 12 in
-[`10-implementation-status.md`](10-implementation-status.md). It does not affect resume
-equivalence, because a resumed run walks the same greedy step as the uninterrupted run it is
-compared against.
+The split run and the uninterrupted run agree on selected set, status and logical evaluation count
+(24). The resumed invocation executed 5 physical evaluations against 14 for the whole run, because
+12 of its 24 reservations were answered from the checkpoint. The budget is now a hard ceiling on
+logical reservations (ADR-020): budget 12 reserves 12, not 14.
 
 ## Tests
 
@@ -114,11 +109,10 @@ to scope: the optimizer's proposal state, not mid-batch evaluation state.
 
 ## Limits
 
-- **Exact mode does not checkpoint, and does not honour the budget.** `exhaustive_search` takes
-  neither `progress` nor a budget: it sweeps cardinality levels until it finds a passing candidate
-  or proves none exists. A run in `mode: exact` therefore never becomes resumable, and
-  `--max-evaluations` has no effect on it. Measured: an exact run on the all-compatible fixture with
-  `max_evaluations: 2` stops after 1 evaluation and writes no checkpoint.
+- **Exact mode does not checkpoint.** `exhaustive_search` honours its budget and the deadline and
+  returns a partial bound when either stops it, but it takes no `progress` object: a resumed exact
+  run would restart from the top cardinality level. A run in `mode: exact` therefore never becomes
+  resumable, and an exhausted exact run clears any stale checkpoint.
 - **Mid-batch evaluation state.** Exact mode evaluates a whole cardinality level as one batch. Even
   if it did checkpoint, interrupting inside a batch would repeat that batch. Adaptive mode evaluates
   one candidate at a time, so this does not affect it.
@@ -130,6 +124,5 @@ to scope: the optimizer's proposal state, not mid-batch evaluation state.
   or the OOM killer writes nothing, and a later `resume` starts that search over. Periodic mid-run
   writes are not implemented; the operator-facing use case is extending an evaluation budget, which
   returns normally.
-- **A hard budget ceiling.** See limitation 12.
 - **Beam and local-search variants.** Still open in M2, and they will need to checkpoint through the
   same interface rather than inventing a second one.

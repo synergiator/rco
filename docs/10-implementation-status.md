@@ -141,14 +141,17 @@ stronger bound.
 
 | run | selected | upper bound | status | evaluations |
 | --- | --- | --- | --- | --- |
-| interactions, `final` + `canonical` | 4 of 6 | 4 (solver, 23 certified) | `OPTIMAL` | 40 |
-| interactions, `final` + `permutation` | 4 of 6 | 6 (0 certified, 142 heuristic) | `FEASIBLE` | 159 |
-| interactions, `incremental` + `canonical` | 3 of 6 | 5 (solver, 23 certified) | `FEASIBLE` | 43 |
-| interactions, `incremental` + `permutation` | 4 of 6 | 6 (0 certified, 112 heuristic) | `FEASIBLE` | 165 |
+| interactions, `final` + `canonical` | 4 of 6 | 4 (solver, 12 certified) | `OPTIMAL` | 36 |
+| interactions, `final` + `permutation` | 4 of 6 | 6 (0 certified, 78 heuristic) | `FEASIBLE` | 133 |
+| interactions, `incremental` + `canonical` | 3 of 6 | 3 (solver, 30 certified) | `OPTIMAL` | 49 |
+| interactions, `incremental` + `permutation` | 4 of 6 | 6 (0 certified, 82 heuristic) | `FEASIBLE` | 131 |
 | repair, `exact` | 3 of 3 | 3 | `OPTIMAL` | 1 |
 
 The canonical `final` run is now `OPTIMAL`: the certified bound of 4 meets the verified
-incumbent of 4. It was `FEASIBLE` with a bound of 6 before the CP-SAT model. The bound was
+incumbent of 4. The `incremental + canonical` row is `OPTIMAL` at 3 too, and independently
+confirmed by `exhaustive_search` on the same snapshot (3 of 6, 42 evaluations). The counts are
+logical reservations; the report also splits them into physical executions, cache hits and
+replays. It was `FEASIBLE` with a bound of 6 before the CP-SAT model. The bound was
 confirmed independently by `exhaustive_search` over the same snapshot, which finds optimum 4 in
 16 evaluations from a separate method.
 
@@ -260,33 +263,31 @@ contains a freshly verified candidate.
    at a time because each result can change the next proposal, so `workers` mainly helps exact
    mode and the fresh-verification step. The demo's permutation runs are the slowest for this
    reason. The deterministic-scheduler half of M2 is still open.
-10. **`resume` continues a search; it does not restart one.** A budget-exhausted run persists
-    its search progress (evaluations spent, phase, bounds, and the observation list) and
+10. **`resume` continues a search; it does not restart one.** A budget-exhausted adaptive run
+    persists its search progress (evaluations spent, phase, bounds, and the observation list) and
     `resume` replays the recorded observations instead of paying for them again. Progress is
     identified by the snapshot and a *resume digest* that excludes the evaluation budget and the
     wall-clock deadline — those bound how far a search goes, so a resume exists to change them.
-    See [`15-checkpointed-resume.md`](15-checkpointed-resume.md). Caveat: the budget is a target,
-    not a hard ceiling. A greedy step runs one whole order and cannot be interrupted, so a run
-    can overshoot its budget; a budget of 12 spends 14 on the interactions demo (see
-    limitation 12).
+    See [`15-checkpointed-resume.md`](15-checkpointed-resume.md).
 11. **`snapshot` is not a separate command.** `inspect` and `optimize` both persist the immutable
     snapshot; `docs/02-architecture.md` lists `rco snapshot` as the target interface.
-12. **The evaluation budget is a target, not a hard ceiling.** `greedy_prefix_search` takes no
-    budget parameter: it walks one whole order, committing each accepted PR as it goes, so a run
-    that starts a greedy step with two units of budget left can spend six. The interactions demo
-    with `max_evaluations: 12` spends 14. Resume equivalence is unaffected — a resumed run walks
-    the same greedy step as the uninterrupted run it is compared against — but the arithmetic
-    "budget 12 then 24 spends 12 more" is approximate by the size of the overshoot, which is why
-    the report publishes replayed and executed counts rather than only the total.
+12. **The evaluation budget is a hard ceiling on logical evaluations.** One ledger reserves a
+    logical evaluation for every attempted ordered candidate before submitting — cache hits and
+    checkpoint replays included — across greedy, delta-debug, solver proposals, random subsets,
+    repair-by-inclusion and the exact sweep. `--max-evaluations 12` spends 12, not 14. A batch
+    already submitted is allowed to finish (bounded in-flight completion); a deadline stops new
+    submissions. Exact mode honours the budget and returns a partial bound rather than OPTIMAL,
+    but it takes no progress object, so a budget-exhausted exact run is not resumable.
 
 ## Next milestones
 
 - **M2 (in progress)** — CP-SAT constraint model with provenance and stronger certified bounds:
   **done** ([`13-cp-sat-bounds.md`](13-cp-sat-bounds.md)). Checkpointed `resume` of optimizer
-  state: **done** ([`15-checkpointed-resume.md`](15-checkpointed-resume.md)). Still open: beam and
-  local-search variants, higher-order prohibitions and duplicate/supersession relations,
-  environment-sensitive cache invalidation tests, and a hard budget ceiling in
-  `greedy_prefix_search` (limitation 12).
+  state: **done** ([`15-checkpointed-resume.md`](15-checkpointed-resume.md)). Budget ledger:
+  **done** (ADR-020; exact mode honours its budget, all paths reserve through one ledger).
+  Still open: beam and local-search variants, higher-order prohibitions and
+  duplicate/supersession relations, environment-sensitive cache invalidation tests, and exact
+  mode resumability.
 - **M3** — BulkPR-Bench track A/B adapters, official scoring, MCon4J and AST-Merging cases,
   baseline comparison reports.
 - **M4 (in progress)** — Paginated GitHub ingestion with fork refs: **done**

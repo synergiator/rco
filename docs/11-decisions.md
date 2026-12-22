@@ -518,3 +518,96 @@ test-only `tested`; all three categories recorded; base verification carries cov
 order setup -> build -> test with first-failure short circuit; whitespace and blank-in-list
 rejected for each category; inspect and report agree; text output names gates and coverage. The
 pack's `test_rco_10_gates.py` also passes (8 cases).
+
+---
+
+## ADR-020 — One ledger reserves every evaluation before it is submitted
+
+**Decision.** Every search path reserves one *logical* evaluation from a single
+`BudgetLedger` before the evaluator is called: the whole-set probe, `evaluate_subset`,
+`greedy_prefix_search`, `delta_debug`, the solver proposal, seeded random subsets,
+repair-by-inclusion, and the cardinality levels of `exhaustive_search` (including
+`parallel_prefetch` batches). The ledger is created once per search and shared; nothing
+increments `result.evaluations` itself any more.
+
+The ledger owns five quantities that were previously conflated or missing:
+
+| field | meaning |
+| --- | --- |
+| `logical` | reservations -- every attempted ordered candidate, **including cache hits and checkpoint replays** (the budgeted quantity) |
+| `physical` | calls that actually executed the evaluator |
+| `cache_hits` | outcomes answered from the persisted evidence cache |
+| `replays` | outcomes answered from a checkpoint |
+| `remaining()` / `exhausted()` | what can still be reserved, and whether a budget or deadline stopped it |
+
+A reservation is refused when the budget is spent **or** the deadline fires. `reserve_batch`
+truncates a batch to the remaining slots before submitting anything. A batch that was already
+submitted is allowed to finish (bounded in-flight completion): neither the budget nor the clock
+can stop a call that has started, and the results returned are the ones that were granted.
+Unvisited candidates are never recorded as failures.
+
+`SearchResult` gains `physical_evaluations` and `deadline_reached`, and `adopt(evaluation)`
+records a verified incumbent only when it is *larger* than the current one, updating the lower
+bound in the same step.
+
+**Exact mode honours the budget and the deadline.** `exhaustive_search` takes `deadline` and
+reads `optimization.max_evaluations`. A level truncated by the budget, or a sweep stopped
+between levels, leaves `interrupted_size` open: a pass below it is `FEASIBLE` with `upper_bound
+= interrupted_size`, never `OPTIMAL`; with no pass the result is `UNKNOWN`, `upper_bound = n`
+and `exhausted = True`. Exact mode still takes no `progress` object, so it writes no checkpoint
+(unchanged limit in `docs/15-checkpointed-resume.md`); the runner now explicitly clears any
+checkpoint for an exact-mode run rather than leaving one a resume cannot use.
+
+**The smaller-pass replacement bug.** `adaptive_search` adopted a greedy incumbent without
+setting `result.lower_bound` (it was set only at the end), so the random stage sampled subsets
+against size 0, and the random/repair stages compared `size > result.lower_bound` against that
+stale value. With seed 108 on a six-PR family where greedy reaches 5 and `{1,6}` passes, a
+size-2 random pass replaced the size-5 incumbent and the reported lower bound dropped to 2.
+`adopt` makes that impossible: an incumbent is replaced only by a strictly larger one, and the
+lower bound moves with it. Reproduced before the fix (`lower_bound == 2`, selected `('1','6')`)
+and tested.
+
+**Report.** `accounting.candidate_evaluations` is now the logical count from the search
+(including cache hits and replays), `accounting.physical_evaluations` the executed count,
+`accounting.replayed` the checkpoint count. Previously `candidate_evaluations` came from the
+evaluator's physical counter, so the two concepts shared a name. `search` gains
+`evaluation_budget`, `evaluations_spent` and `deadline_reached`. The Markdown evaluation row
+reads `N logical (physical P, cache hits C, replayed R)`. `--max-evaluations` below 1 is
+rejected with a `RunError` (exit 2) instead of being ignored (`if override:` treated 0 as
+absent).
+
+**Measured change.** Interactions fixture, `mode: budgeted`, `ordering: canonical`, `workers: 1`:
+
+| run | logical | physical | cache | replayed | status | selected |
+| --- | --- | --- | --- | --- | --- | --- |
+| budget 12 | 12 | 9 | 3 | 0 | `BUDGET_EXHAUSTED` | `1, 3` |
+| budget 12 then resume to 24 | 24 | 5 | 7 | 12 | `BUDGET_EXHAUSTED` | `1, 3, 9, 10` |
+| uninterrupted 24 | 24 | 14 | 10 | 0 | `BUDGET_EXHAUSTED` | `1, 3, 9, 10` |
+
+Budget 12 used to spend 14. Resume equivalence still holds (selected set, status and logical
+count agree), and the replayed run executes 5 physical evaluations against 14.
+
+The demo table changes because `adopt` keeps the greedy lower bound: `incremental + canonical`
+is now `OPTIMAL` at 3 with 30 certified constraints (was `FEASIBLE` bound 5). Confirmed
+independently by `exhaustive_search` on the same snapshot, which returns `OPTIMAL` at 3 in 42
+evaluations. The other four rows keep their status and selected set with fewer evaluations.
+
+**Compatibility.** `greedy_prefix_search`, `delta_debug`, `evaluate_subset` and
+`parallel_prefetch` accept an optional `ledger`; a bare call constructs one with no limit, so
+existing direct callers keep working and still report `evaluations`/`cache_hits` correctly.
+`search` passes `deadline` to `exhaustive_search` under `mode: exact`. `exhausted` remains
+budget-only, so a deadline stop is still not resumable. No schema bump: the stored evidence
+identity, cache key and checkpoint observation format are unchanged; only counters and status
+labels changed.
+
+**Test.** `tests/test_budget_ledger.py` (50 cases): ledger reservation, batch truncation and
+the four counter classes; budgets 1/2/3/7 over canonical and permutation, exact and budgeted,
+with a solver enabled (`len(oracle.calls) == physical <= logical <= budget`); greedy,
+delta-debug, random and repair stopping at the budget; a deadline crossing inside a nested loop
+stops submissions and leaves `deadline_reached=True`, `exhausted=False`; a batch larger than
+the remaining slots submits only the granted candidates; exact mode stopped at budget returns a
+partial bound and never false OPTIMAL; an unvisited order is not a failure; the smaller-pass
+replacement is prevented; cache hits and replays are counted separately and sum to logical;
+the exact-mode budget stop writes no checkpoint; `--max-evaluations 0` is rejected. The pack's
+`test_rco_12_budget.py` passes in full (20 cases) against this implementation; 19 of its 20
+failed on the pre-fix tree.

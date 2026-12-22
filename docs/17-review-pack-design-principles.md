@@ -75,9 +75,11 @@ enforcement that counts the wrong quantity either overspends or under-uses. **Re
 submitting**, check at every loop head including nested loops and batches, and never treat an
 unvisited candidate as a failure.
 
-**Implication here.** Checkpointed resume already publishes `replayed` and `executed` separately,
-which is this principle applied. The open case is budget: budget 12 spends 14 evaluations (RCO-12)
-because the dispatcher is not a single ledger. The fix is the ledger, not a clamp at the end.
+**Implication here.** Checkpointed resume publishes `replayed` and `executed` separately, and the
+budget ledger (ADR-020) is what closed the open case: one ledger reserves a logical evaluation
+before every submission across every search path and reports logical, physical, cache and replay
+counts separately. A budget is enforced by where the reservation happens, not by clamping at the
+end.
 
 ## 4. Evidence is scoped to an exact assignment, and scope is part of the evidence
 
