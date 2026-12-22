@@ -36,6 +36,103 @@ Evaluator = Callable[[tuple[str, ...]], Evaluation]
 BatchEvaluatorFn = Callable[[list[tuple[str, ...]]], list[Evaluation]]
 
 
+@dataclass(slots=True)
+class BudgetLedger:
+    """The single place a search evaluation is reserved, spent and counted.
+
+    One logical evaluation is reserved for every *attempted* ordered candidate, before the
+    evaluator is called. That includes a candidate answered from the evidence cache and one
+    replayed from a checkpoint: both are steps the search took, and the budget bounds how far
+    the search goes rather than how many commands it executed. The ledger also keeps the
+    separate quantities that a single counter would conflate:
+
+    - ``logical`` -- reservations, including cache hits and replays (the budgeted quantity);
+    - ``physical`` -- calls that actually executed the evaluator;
+    - ``cache_hits`` -- outcomes answered from the persisted evidence cache;
+    - ``replays`` -- outcomes answered from a checkpoint instead of being evaluated again.
+
+    ``limit == 0`` means unbounded. A deadline is checked before every reservation; once it
+    fires no further evaluation is submitted. A batch that was already submitted is allowed to
+    complete (bounded in-flight work) because neither the budget nor the deadline can stop a
+    call that has started.
+    """
+
+    limit: int = 0
+    deadline: Callable[[], bool] | None = None
+    sink: SearchResult | None = None
+    logical: int = 0
+    physical: int = 0
+    cache_hits: int = 0
+    replays: int = 0
+    _replayed_next: bool = False
+
+    def deadline_reached(self) -> bool:
+        return bool(self.deadline is not None and self.deadline())
+
+    def remaining(self) -> int | None:
+        """Reservations left, or ``None`` when the budget is unbounded."""
+        if not self.limit:
+            return None
+        return max(self.limit - self.logical, 0)
+
+    def exhausted(self) -> bool:
+        if self.deadline_reached():
+            return True
+        return bool(self.limit and self.logical >= self.limit)
+
+    def try_reserve(self) -> bool:
+        """Reserve one logical evaluation, or return ``False`` if none is available."""
+        if self.exhausted():
+            return False
+        self.logical += 1
+        return True
+
+    def reserve_batch(self, count: int) -> int:
+        """Reserve up to ``count`` evaluations; returns how many were granted.
+
+        A batch larger than the remaining budget is truncated to the remaining slots before
+        anything is submitted. Unvisited orders are never submitted and never treated as
+        failures.
+        """
+        if count <= 0 or self.deadline_reached():
+            return 0
+        granted = count
+        if self.limit:
+            granted = min(count, max(self.limit - self.logical, 0))
+        self.logical += granted
+        return granted
+
+    def mark_replayed(self) -> None:
+        """Mark that the next recorded outcome was answered from a checkpoint."""
+        self._replayed_next = True
+
+    def record(self, evaluation: Evaluation) -> None:
+        if self._replayed_next:
+            self._replayed_next = False
+            self.replays += 1
+        elif evaluation.from_cache:
+            self.cache_hits += 1
+        else:
+            self.physical += 1
+        self._publish()
+
+    def submit(self, evaluate: Evaluator, order: tuple[str, ...]) -> Evaluation | None:
+        """Reserve one evaluation, run it, record the outcome; ``None`` when no budget."""
+        if not self.try_reserve():
+            return None
+        evaluation = evaluate(order)
+        self.record(evaluation)
+        return evaluation
+
+    def _publish(self) -> None:
+        if self.sink is None:
+            return
+        self.sink.evaluations = self.logical
+        self.sink.physical_evaluations = self.physical
+        self.sink.cache_hits = self.cache_hits
+        self.sink.replayed = self.replays
+
+
 # --------------------------------------------------------------------------------------
 # Checkpointed progress
 # --------------------------------------------------------------------------------------
@@ -386,16 +483,39 @@ class SearchResult:
     incumbent: Evaluation | None = None
     lower_bound: int = 0
     upper_bound: int = 0
+    #: Logical evaluations reserved (including cache hits and checkpoint replays).
     evaluations: int = 0
+    #: Evaluations that actually executed the evaluator.
+    physical_evaluations: int = 0
     cache_hits: int = 0
     #: Evaluations answered from a checkpoint instead of being executed again.
     replayed: int = 0
     test_executions: int = 0
+    #: True when the evaluation budget ran out; a wall-clock stop leaves it False.
     exhausted: bool = False
+    #: True when the search stopped scheduling because its deadline fired.
+    deadline_reached: bool = False
     reason: str = ""
     notes: list[str] = field(default_factory=list)
     proofs: list[dict[str, Any]] = field(default_factory=list)
     bound: BoundAssessment | None = None
+
+    def adopt(self, evaluation: Evaluation) -> bool:
+        """Record a verified incumbent if it is larger than the current one.
+
+        The lower bound is updated in the same step. Keeping the two separate is what let a
+        later, smaller passing probe replace a better greedy incumbent: the random stage used
+        the stale lower bound, and the replacement then lowered the verified size.
+        """
+        size = len(evaluation.candidate.ordered_ids)
+        current = (
+            len(self.incumbent.candidate.ordered_ids) if self.incumbent is not None else 0
+        )
+        if not evaluation.passed or size <= max(current, self.lower_bound):
+            return False
+        self.incumbent = evaluation
+        self.lower_bound = size
+        return True
 
     @property
     def certified_gap(self) -> int:
@@ -481,20 +601,26 @@ def evaluate_subset(
     relations: Relations,
     evaluate: Evaluator,
     result: SearchResult,
+    ledger: BudgetLedger | None = None,
 ) -> Evaluation | None:
     """Evaluate the orders declared for one subset, stopping at the first PASS.
 
     Under canonical ordering this is a single evaluation. Under permutation ordering it walks
     the declared order list, so an alternative order can rescue an otherwise failing subset,
     which is the point of that policy. Returns the last evaluation, or ``None`` when the subset
-    has no admissible order.
+    has no admissible order or the budget ran out before one could be evaluated.
+
+    Every candidate is reserved against the ledger *before* the evaluator is called, so a budget
+    or deadline that runs out leaves the remaining orders unvisited rather than failed.
     """
+    ledger = ledger or BudgetLedger(sink=result)
     last: Evaluation | None = None
     for candidate in order_candidates(subset, snapshot, config, relations):
-        last = evaluate(candidate)
-        result.evaluations += 1
-        if last.from_cache:
-            result.cache_hits += 1
+        if ledger.exhausted():
+            break
+        last = ledger.submit(evaluate, candidate)
+        if last is None:
+            break
         if last.passed:
             break
     return last
@@ -513,37 +639,44 @@ def greedy_prefix_search(
     config: RunConfig,
     evaluate: Evaluator,
     relations: Relations,
+    ledger: BudgetLedger | None = None,
 ) -> SearchResult:
     """FIFO-style greedy: extend the accepted set one PR at a time in ``order``.
 
     A PR is accepted when the extended candidate verifies. This is the throughput baseline, and
     it is also the first source of a verified incumbent in adaptive search.
+
+    Each step reserves its evaluation from ``ledger`` before submitting, so a run that starts
+    this step with two units of budget can spend at most two more; the order is walked only as
+    far as the ledger allows and the unvisited PRs stay unvisited.
     """
     accepted: list[str] = []
     result = SearchResult(status=Status.UNKNOWN, upper_bound=len(ids))
+    ledger = ledger or BudgetLedger(sink=result)
     for pr_id in order:
+        if ledger.exhausted():
+            break
         if pr_id in relations.must_exclude or pr_id not in ids:
             continue
         trial = [*accepted, pr_id]
         candidates = order_candidates(trial, snapshot, config, relations)
         if not candidates:
             continue
-        evaluation = evaluate(candidates[0])
-        result.evaluations += 1
-        if evaluation.from_cache:
-            result.cache_hits += 1
+        evaluation = ledger.submit(evaluate, candidates[0])
+        if evaluation is None:
+            break
         for extra in candidates[1:]:
-            if evaluation.passed:
+            if evaluation.passed or ledger.exhausted():
                 break
-            evaluation = evaluate(extra)
-            result.evaluations += 1
-            if evaluation.from_cache:
-                result.cache_hits += 1
+            # A None here means the budget ran out before this order could be tried; the
+            # previous evaluation stands and nothing is recorded as a failure.
+            next_evaluation = ledger.submit(evaluate, extra)
+            if next_evaluation is None:
+                break
+            evaluation = next_evaluation
         if evaluation.passed:
             accepted = list(evaluation.candidate.ordered_ids)
-            result.incumbent = evaluation
-    if result.incumbent is not None:
-        result.lower_bound = len(result.incumbent.candidate.ordered_ids)
+            result.adopt(evaluation)
     return result
 
 
@@ -575,18 +708,48 @@ def parallel_prefetch(
     evaluate: Evaluator,
     batch: BatchEvaluatorFn | None,
     limit: int,
+    ledger: BudgetLedger | None = None,
+    result: SearchResult | None = None,
 ) -> list[Evaluation]:
     """Evaluate up to ``limit`` candidates, in parallel when a batch evaluator exists.
 
     Results are returned in submission order, so the caller's decisions never depend on which
     worker finished first. This is the only place concurrency enters the search.
+
+    ``ledger`` caps the work: a batch larger than the remaining budget is truncated before
+    anything is submitted, and with an unprefetched evaluator the deadline is checked before
+    every call. A batch that was already submitted is allowed to finish (bounded in-flight
+    completion); results returned are the ones that were granted.
     """
     selected = list(candidates[:limit])
     if not selected:
         return []
+    if ledger is None:
+        ledger = BudgetLedger(sink=result)
+    if ledger.deadline_reached():
+        return []
     if batch is None or len(selected) == 1:
-        return [evaluate(item) for item in selected]
-    return batch(selected)
+        outcomes: list[Evaluation] = []
+        for item in selected:
+            if ledger.exhausted():
+                break
+            outcome = ledger.submit(evaluate, item)
+            if outcome is None:
+                break
+            outcomes.append(outcome)
+        return outcomes
+    granted = ledger.reserve_batch(len(selected))
+    selected = selected[:granted]
+    if not selected:
+        return []
+    outcomes = list(batch(selected))
+    if len(outcomes) != len(selected):
+        raise RuntimeError(
+            f"batch evaluator returned {len(outcomes)} results for {len(selected)} candidates"
+        )
+    for outcome in outcomes:
+        ledger.record(outcome)
+    return outcomes
 
 
 def checked_evaluator(evaluate: Evaluator) -> Evaluator:
@@ -623,6 +786,7 @@ def exhaustive_search(
     evaluate: Evaluator,
     relations: Relations,
     batch: BatchEvaluatorFn | None = None,
+    deadline: Callable[[], bool] | None = None,
 ) -> SearchResult:
     """Reference optimiser: enumerate every admissible subset, cardinality descending.
 
@@ -635,6 +799,12 @@ def exhaustive_search(
     size -- never OPTIMAL. An inconclusive candidate on the same level as the pass does not open
     anything: that size is already achieved by the pass, and everything above it was closed
     separately. INFEASIBLE is claimed only when the whole space produced conclusive failures.
+
+    The evaluation budget (``optimization.max_evaluations``) and the optional ``deadline`` are
+    honoured here as in the adaptive search. Stopping early leaves the unvisited levels open:
+    the result is a partial bound (never OPTIMAL from incomplete coverage), ``exhausted`` says
+    whether the budget ran out, and ``deadline_reached`` says whether the clock stopped it. An
+    unvisited candidate is never recorded as a failure.
 
     Under ``permutation`` ordering each subset contributes the orders allowed by
     ``max_permutations_per_subset`` and ``max_permutation_size``; the resulting optimality claim
@@ -659,11 +829,22 @@ def exhaustive_search(
             ),
         ),
     )
-    inconclusive = False
+    ledger = BudgetLedger(
+        limit=config.optimization.max_evaluations or 0,
+        deadline=deadline,
+        sink=result,
+    )
     #: Largest cardinality whose level contained an inconclusive candidate. While it stays above
     #: the incumbent, a larger pass is still possible and no optimality claim is sound.
     open_size = 0
+    #: Largest cardinality left partly or wholly unvisited because the budget or deadline ran
+    #: out. Same effect on the bound as an inconclusive level, and never a proved failure.
+    interrupted_size = 0
     for size in range(n, 0, -1):
+        if ledger.exhausted():
+            interrupted_size = max(interrupted_size, size)
+            result.deadline_reached = ledger.deadline_reached()
+            break
         level: list[tuple[str, ...]] = []
         for subset in itertools.combinations(canonical, size):
             if not relations.admissible(subset):
@@ -673,31 +854,40 @@ def exhaustive_search(
             level.extend(order_candidates(subset, snapshot, config, relations))
         if not level:
             continue
-        # Level-synchronous: the whole cardinality level is evaluated as one ordered batch.
+        # Level-synchronous: the level is evaluated as one ordered batch, truncated to what the
+        # ledger can still grant. A batch already submitted runs to completion.
         probes = parallel_prefetch(
-            level, evaluate=evaluate, batch=batch, limit=len(level)
+            level,
+            evaluate=evaluate,
+            batch=batch,
+            limit=len(level),
+            ledger=ledger,
+            result=result,
         )
+        if len(probes) < len(level):
+            # The level was truncated by the budget or the deadline; the unvisited candidates
+            # of this size were never evaluated and must not be treated as failures.
+            interrupted_size = max(interrupted_size, size)
+            result.deadline_reached = ledger.deadline_reached()
         for probe in probes:
-            result.evaluations += 1
-            if probe.from_cache:
-                result.cache_hits += 1
             if probe.passed:
-                result.incumbent = probe
-                result.lower_bound = size
-                if open_size > size:
-                    # A larger cardinality was left unresolved, so a better selection may exist.
-                    result.upper_bound = open_size
+                result.adopt(probe)
+                upper = max(open_size, interrupted_size)
+                if upper > size:
+                    # A larger cardinality was left unresolved or unvisited, so a better
+                    # selection may exist.
+                    result.upper_bound = upper
                     result.status = Status.FEASIBLE
                     result.reason = (
-                        f"passing candidate of size {size}; cardinality {open_size} was left "
+                        f"passing candidate of size {size}; cardinality {upper} was left "
                         "unresolved, so optimality is not proven"
                     )
                     result.bound = BoundAssessment(
                         source=BoundSource.EXHAUSTIVE,
-                        value=open_size,
+                        value=upper,
                         detail=(
-                            f"cardinality {open_size} had an inconclusive candidate and stays "
-                            "open; smaller cardinalities were excluded"
+                            f"cardinality {upper} was not closed (inconclusive or unvisited) "
+                            "and stays open; smaller cardinalities were excluded"
                         ),
                     )
                 else:
@@ -711,20 +901,34 @@ def exhaustive_search(
                     )
                 return result
             if not probe.conclusive_failure:
-                inconclusive = True
                 open_size = max(open_size, size)
                 result.notes.append(
                     f"candidate {probe.candidate.ordered_ids} returned {probe.outcome}; "
                     "this is not evidence of infeasibility"
                 )
-    result.lower_bound = 0
-    if inconclusive:
+        if len(probes) < len(level):
+            break
+    budget_hit = bool(ledger.limit and ledger.logical >= ledger.limit)
+    result.exhausted = budget_hit
+    result.deadline_reached = ledger.deadline_reached()
+    if open_size or interrupted_size:
+        # The largest cardinality left open or unvisited bounds the optimum from above. With no
+        # verified incumbent the sweep reports the full universe as its bound, as it did before
+        # budgets were honoured, rather than claiming anything about unvisited levels.
+        result.lower_bound = 0
         result.status = Status.UNKNOWN
         result.upper_bound = n
-        result.reason = (
-            "no admissible subset verified, but at least one candidate failed inconclusively, "
-            "so infeasibility is not proven"
-        )
+        if interrupted_size:
+            result.reason = (
+                "the sweep stopped before every cardinality was evaluated; the largest "
+                f"unvisited level ({interrupted_size}) stays open, so no pass and no "
+                "infeasibility is proven"
+            )
+        else:
+            result.reason = (
+                "no admissible subset verified, but at least one candidate failed "
+                "inconclusively, so infeasibility is not proven"
+            )
         return result
     result.status = Status.INFEASIBLE
     result.upper_bound = 0
@@ -745,16 +949,21 @@ def delta_debug(
     config: RunConfig,
     result: SearchResult,
     max_probes: int = 24,
+    ledger: BudgetLedger | None = None,
 ) -> tuple[str, ...]:
     """Minimise an observed failing set, keeping a conclusive failure at every step.
 
     The output is not a proven universally-incompatible group; it is evidence that "this exact
     set fails in the declared orders". It is recorded as a no-good over exactly that set.
+
+    Every probe is reserved from ``ledger`` first. A probe the budget cannot pay for is not
+    submitted and not interpreted: the minimisation simply stops at the last conclusive failure.
     """
     current = list(snapshot.canonical(failing))
     probes = 0
+    ledger = ledger or BudgetLedger(sink=result)
     chunk = max(len(current) // 2, 1)
-    while len(current) > 1 and probes < max_probes:
+    while len(current) > 1 and probes < max_probes and not ledger.exhausted():
         found = False
         for start in range(0, len(current), chunk):
             without = [
@@ -762,11 +971,11 @@ def delta_debug(
             ]
             if not without:
                 continue
-            probe = evaluate(snapshot.canonical(without))
+            probe = ledger.submit(evaluate, snapshot.canonical(without))
+            if probe is None:
+                # No budget left: stop without touching ``found``.
+                return tuple(current)
             probes += 1
-            result.evaluations += 1
-            if probe.from_cache:
-                result.cache_hits += 1
             if probe.conclusive_failure:
                 current = without
                 found = True
@@ -790,6 +999,7 @@ def _probe_solver_proposal(
     result: SearchResult,
     budget: int,
     spent: Callable[[], bool],
+    ledger: BudgetLedger | None = None,
 ) -> None:
     """Evaluate the solver's maximal selection as one candidate proposal.
 
@@ -821,8 +1031,13 @@ def _probe_solver_proposal(
     orders = order_candidates(candidate, snapshot, config, relations)
     if not orders:
         return
-    affordable = budget == 0 or result.evaluations + len(orders) <= budget
-    if not affordable or spent():
+    if ledger is None:
+        ledger = BudgetLedger(limit=budget, deadline=spent, sink=result)
+        # Bare callers (tests, external callers) report the spend so far through the result.
+        ledger.logical = result.evaluations
+    remaining = ledger.remaining()
+    affordable = remaining is None or len(orders) <= remaining
+    if not affordable or ledger.exhausted():
         result.notes.append(
             "the CP-SAT maximal-selection proposal was not evaluated: "
             f"{len(orders)} evaluation(s) needed, not affordable within the budget"
@@ -835,12 +1050,10 @@ def _probe_solver_proposal(
         relations=relations,
         evaluate=evaluate,
         result=result,
+        ledger=ledger,
     )
     if probe is not None and probe.passed:
-        size = len(probe.candidate.ordered_ids)
-        if size > result.lower_bound:
-            result.incumbent = probe
-            result.lower_bound = size
+        if result.adopt(probe):
             result.notes.append("incumbent improved by the CP-SAT maximal-selection proposal")
         return
     result.notes.append(
@@ -895,10 +1108,13 @@ def adaptive_search(
     # observations, evaluated sets, counters -- is reconstructed rather than special-cased.
     previous = list(progress.observations) if progress is not None else []
 
+    # One ledger for the whole search: every path below (subset, greedy, delta-debug, solver
+    # proposal, random, repair) reserves through it before submitting, so the budget bounds all
+    # of them and the counts cannot drift apart.
+    ledger = BudgetLedger(limit=budget, deadline=deadline, sink=result)
+
     def spent() -> bool:
-        if budget and result.evaluations >= budget:
-            return True
-        return bool(deadline and deadline())
+        return ledger.exhausted()
 
     # Every evaluation is retained as an observation. Classification happens once, when the
     # bound is recomputed: a no-good is certifying only if its scope covers the declared order
@@ -928,15 +1144,13 @@ def adaptive_search(
         )
 
     def evaluate(order: tuple[str, ...]) -> Evaluation:
-        # Counting stays with the callers (``evaluate_subset``, ``delta_debug``,
-        # ``greedy_prefix_search``), which each spend a known number of budget units. Counting
-        # here as well would double every evaluation. A replayed call is counted by its caller
-        # like any other, which is the behaviour a resume needs: the budget bounds how far the
-        # search goes, and a replayed step is one it already took.
+        # The ledger owns all counting. It reserved this evaluation before calling us; here we
+        # only answer from the checkpoint when possible and mark the answer so the ledger can
+        # classify it as a replay rather than a physical execution or a cache hit.
         recorded = replay(order)
         if recorded is not None:
             evaluation = recorded
-            result.replayed += 1
+            ledger.mark_replayed()
         else:
             evaluation = inner_evaluate(order)
         # Identity is enforced at the ``parallel_prefetch`` boundary, which every search path
@@ -982,10 +1196,10 @@ def adaptive_search(
             relations=relations,
             evaluate=evaluate,
             result=result,
+            ledger=ledger,
         )
         if probe is not None and probe.passed:
-            result.incumbent = probe
-            result.lower_bound = len(probe.candidate.ordered_ids)
+            result.adopt(probe)
             result.upper_bound = result.lower_bound
             result.status = Status.OPTIMAL
             result.reason = "the entire eligible set verified"
@@ -996,7 +1210,12 @@ def adaptive_search(
                 "not monotone, so no subset is excluded by this observation"
             )
             minimised = delta_debug(
-                whole, evaluate=evaluate, snapshot=snapshot, config=config, result=result
+                whole,
+                evaluate=evaluate,
+                snapshot=snapshot,
+                config=config,
+                result=result,
+                ledger=ledger,
             )
             result.proofs.append(
                 {
@@ -1019,15 +1238,9 @@ def adaptive_search(
             config=config,
             evaluate=evaluate,
             relations=relations,
+            ledger=ledger,
         )
-        result.evaluations += greedy.evaluations
-        result.cache_hits += greedy.cache_hits
-        if greedy.incumbent and (
-            result.incumbent is None
-            or len(greedy.incumbent.candidate.ordered_ids)
-            > len(result.incumbent.candidate.ordered_ids)
-        ):
-            result.incumbent = greedy.incumbent
+        if greedy.incumbent and result.adopt(greedy.incumbent):
             result.notes.append(f"incumbent improved by {name} greedy")
 
     # 3. A CP-SAT proposal: re-solve the model with the evidence gathered so far and propose
@@ -1060,6 +1273,7 @@ def adaptive_search(
         result=result,
         budget=budget,
         spent=spent,
+        ledger=ledger,
     )
 
     # 4. Seeded random subsets, largest first, to escape greedy local optima. Subsets are
@@ -1086,13 +1300,10 @@ def adaptive_search(
             relations=relations,
             evaluate=evaluate,
             result=result,
+            ledger=ledger,
         )
-        if probe is not None and probe.passed:
-            size = len(probe.candidate.ordered_ids)
-            if size > result.lower_bound:
-                result.incumbent = probe
-                result.lower_bound = size
-                result.notes.append("incumbent improved by seeded random subset")
+        if probe is not None and probe.passed and result.adopt(probe):
+            result.notes.append("incumbent improved by seeded random subset")
 
     # 5. Repair-by-inclusion around the incumbent: try adding each excluded PR, one inclusion
     # level at a time so an accepted addition is visible to the next level.
@@ -1116,15 +1327,12 @@ def adaptive_search(
                 relations=relations,
                 evaluate=evaluate,
                 result=result,
+                ledger=ledger,
             )
-            if probe is not None and probe.passed:
-                size = len(probe.candidate.ordered_ids)
-                if size > result.lower_bound:
-                    result.incumbent = probe
-                    result.lower_bound = size
-                    chosen = list(probe.candidate.ordered_ids)
-                    improved = True
-                    result.notes.append(f"incumbent improved by inclusion of {pr}")
+            if probe is not None and probe.passed and result.adopt(probe):
+                chosen = list(probe.candidate.ordered_ids)
+                improved = True
+                result.notes.append(f"incumbent improved by inclusion of {pr}")
         if not improved:
             break
 
@@ -1162,6 +1370,7 @@ def adaptive_search(
         exhausted = budget > 0 and result.evaluations >= budget
         result.status = Status.BUDGET_EXHAUSTED if exhausted else Status.FEASIBLE
         result.exhausted = exhausted
+        result.deadline_reached = ledger.deadline_reached()
         if not result.reason:
             result.reason = (
                 "verified incumbent found; certified upper bound not reached"
@@ -1176,6 +1385,7 @@ def adaptive_search(
         # that stopped for lack of budget is resumable, one that finished its steps is not.
         result.status = Status.UNKNOWN
         result.exhausted = budget > 0 and result.evaluations >= budget
+        result.deadline_reached = ledger.deadline_reached()
         result.reason = result.reason or "no verified candidate found within the budget"
     # A completed search records its final state; the caller decides whether an exhausted run
     # keeps it as a resume point or a finished run clears it.
@@ -1210,6 +1420,7 @@ def search(
             evaluate=evaluate,
             relations=relations,
             batch=batch,
+            deadline=deadline,
         )
     return adaptive_search(
         ids,

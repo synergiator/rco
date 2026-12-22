@@ -363,11 +363,19 @@ def build_report(
             "notes": notes,
             "proofs": result.proofs,
             "budget_exhausted": result.exhausted,
+            "deadline_reached": bool(getattr(result, "deadline_reached", False)),
+            "evaluation_budget": config.optimization.max_evaluations,
+            "evaluations_spent": result.evaluations,
             "bound": _bound_block(result, relations),
         },
         "accounting": {
-            "candidate_evaluations": evaluator_stats.evaluations,
+            # Logical reservations: every attempted ordered candidate, including cache hits
+            # and checkpoint replays. This is the budgeted quantity.
+            "candidate_evaluations": result.evaluations,
+            # Calls that actually executed the evaluator.
+            "physical_evaluations": getattr(evaluator_stats, "evaluations", 0),
             "cache_hits": evaluator_stats.cache_hits,
+            "replayed": result.replayed,
             "test_executions": evaluator_stats.test_executions,
             "git_merges": evaluator_stats.git_merges,
             "elapsed_seconds": round(elapsed_seconds, 3),
@@ -583,8 +591,10 @@ def render_markdown(report: dict[str, Any]) -> str:
         *_estimate_rows(search_block),
         f"| base verification | {report['base_verification']['outcome']} |",
         f"| coverage | {report['base_verification'].get('coverage_level', '—')} |",
-        f"| evaluations | {report['accounting']['candidate_evaluations']}"
-        f" (cache hits {report['accounting']['cache_hits']}) |",
+        f"| evaluations | {report['accounting']['candidate_evaluations']} logical"
+        f" (physical {report['accounting'].get('physical_evaluations', 0)}, "
+        f"cache hits {report['accounting']['cache_hits']}, "
+        f"replayed {report['accounting'].get('replayed', 0)}) |",
         f"| test executions | {report['accounting']['test_executions']} |",
         "",
         f"Reason: {search_block['reason'] or '—'}",
@@ -721,7 +731,12 @@ def run_optimize(
         config.optimization.mode = SearchMode(mode_override)
     if workers_override:
         config.optimization.workers = workers_override
-    if max_evaluations_override:
+    if max_evaluations_override is not None:
+        if max_evaluations_override < 1:
+            raise RunError(
+                "max_evaluations must be at least 1: the evaluation budget is a positive "
+                f"number of logical evaluations, got {max_evaluations_override}"
+            )
         config.optimization.max_evaluations = max_evaluations_override
 
     started = time.monotonic()
@@ -878,9 +893,12 @@ def run_optimize(
         # Declared limitations of the snapshot (missing token, API unreachable) belong with
         # the search notes so a reader of the report cannot take "open PRs" for granted.
         report["search"]["notes"].extend(provider_notes)
-    if result.exhausted:
-        # Only an exhausted search has somewhere to continue from. The budget stored is the
-        # size of the whole search, so a later resume does not have to guess how much to add.
+    resumable = result.exhausted and config.optimization.mode is not SearchMode.EXACT
+    if resumable:
+        # Only an exhausted adaptive search has somewhere to continue from. The budget stored is
+        # the size of the whole search, so a later resume does not have to guess how much to add.
+        # Exact mode honours its budget but takes no progress object, so it has no checkpoint to
+        # continue from (documented limit in docs/15-checkpointed-resume.md).
         store.save_checkpoint(
             run_id,
             snapshot.snapshot_digest(),
@@ -892,7 +910,8 @@ def run_optimize(
             },
         )
     else:
-        # A finished search has nothing left to continue.
+        # A finished search, or an exact sweep that stopped on budget it cannot resume, has
+        # nothing left to continue; a stale checkpoint must not linger.
         store.clear_checkpoint(run_id)
     if resume:
         report["resume"] = {
