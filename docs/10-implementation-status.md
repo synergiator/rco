@@ -68,6 +68,15 @@ classification, so a flaky gate is `FLAKY` in both places rather than passing th
 luck. When it fails, `release_candidate` carries the outcome and the detail beside
 `verified: false`, so the reader can tell a failing gate from an infrastructure error.
 
+**Gate semantics.** `PASS` requires at least one acceptance gate (`build` or `test`). `setup`
+provisions the environment and is not an acceptance gate: a setup-only configuration is
+`UNRESOLVED` at verification time and blocks `rco inspect`, and a command that asserts the
+candidate belongs under `build` or `test`. A build-only configuration is a pass labelled
+`build-verified` with `tested: false`. Empty and whitespace-only commands are rejected at
+configuration validation. Reports carry `coverage` (which categories actually executed, taken
+from the recorded steps) and `coverage_level`; `rco inspect --json` has a `gates` block that
+agrees with the report's readiness.
+
 **Evidence identity.** A stored verdict is keyed on the whole verification contract -- snapshot,
 ordered candidate, ordering policy, verification policy, backend, gate commands, effective
 environment, attempts, timeout, CPU and memory limits, network, image identity and the evidence

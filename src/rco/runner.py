@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -346,6 +347,8 @@ def build_report(
         "base_verification": {
             "outcome": str(base_evaluation.outcome),
             "detail": base_evaluation.detail,
+            "coverage": _gate_coverage(getattr(base_evaluation, "steps", ())),
+            "coverage_level": _coverage_level(getattr(base_evaluation, "steps", ())),
         },
         "search": {
             "status": str(result.status),
@@ -380,6 +383,8 @@ def build_report(
         "exported_ref": exported_ref,
     }
     if fresh is not None and fresh.outcome is Outcome.PASS:
+        coverage = _gate_coverage(fresh.steps)
+        level = _coverage_level(fresh.steps)
         report["release_candidate"] = {
             "verified": True,
             "fresh_verification": True,
@@ -387,6 +392,12 @@ def build_report(
             "tree_sha": fresh.tree_sha,
             "merge_order": list(fresh.candidate.ordered_ids),
             "duration_ms": fresh.duration_ms,
+            # Which acceptance categories actually ran, so a build-only pass cannot be read as
+            # "tested". ``verified`` means the explicit acceptance gates passed; the level says
+            # how strong that evidence is.
+            "coverage": coverage,
+            "coverage_level": level,
+            "tested": coverage["test"],
         }
     elif result.incumbent is not None:
         # Keep the classification reason: "did not pass" cannot be acted on, and a reader has
@@ -399,6 +410,22 @@ def build_report(
             "detail": fresh.detail if fresh is not None else "",
         }
     return report
+
+
+def _gate_coverage(steps: Sequence[Any]) -> dict[str, bool]:
+    """Which gate categories actually executed, derived from the recorded steps."""
+    ran = {getattr(step, "category", "") for step in steps}
+    return {category: category in ran for category in ("setup", "build", "test")}
+
+
+def _coverage_level(steps: Sequence[Any]) -> str:
+    """``tested`` (a test gate ran), ``build-verified`` (build only) or ``none``."""
+    coverage = _gate_coverage(steps)
+    if coverage["test"]:
+        return "tested"
+    if coverage["build"]:
+        return "build-verified"
+    return "none"
 
 
 def _bound_block(result: SearchResult, relations: Relations) -> dict[str, Any]:
@@ -555,6 +582,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f" ({search_block['certified_relative_gap_percent']} %) |",
         *_estimate_rows(search_block),
         f"| base verification | {report['base_verification']['outcome']} |",
+        f"| coverage | {report['base_verification'].get('coverage_level', '—')} |",
         f"| evaluations | {report['accounting']['candidate_evaluations']}"
         f" (cache hits {report['accounting']['cache_hits']}) |",
         f"| test executions | {report['accounting']['test_executions']} |",
@@ -618,6 +646,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"- freshly verified commit: `{rc['result_sha']}` (tree `{rc['tree_sha']}`)"
             )
+            ran = ", ".join(k for k, v in rc.get("coverage", {}).items() if v) or "none"
+            lines.append(f"- coverage: {rc.get('coverage_level', '—')} (executed gates: {ran})")
             lines.append(f"- exported ref: `{report['exported_ref']}`")
         else:
             lines.append(f"- not verified: {rc.get('reason', '')}")
@@ -1027,10 +1057,22 @@ def inspect_repository(repo_path: str, base_ref: str | None, config: RunConfig) 
 
     findings: list[str] = list(provider_notes)
     blocking: list[str] = []
-    if not config.verification.has_gates:
-        blocking.append(
-            "verification.setup/build/test are empty: RCO will not report PASS without "
-            "declared gates"
+    verification = config.verification
+    if not verification.has_gates:
+        if verification.setup:
+            blocking.append(
+                "only verification.setup is configured: setup provisions the environment and is "
+                "not an acceptance gate. Declare verification.build or verification.test"
+            )
+        else:
+            blocking.append(
+                "verification.setup/build/test are empty: RCO will not report PASS without "
+                "declared gates"
+            )
+    elif verification.build and not verification.test:
+        findings.append(
+            "only verification.build is configured: a passing run is build-verified, not "
+            "tested. Declare verification.test to assert behaviour"
         )
     if config.verification.backend.value == "container":
         if not config.verification.image:
@@ -1065,6 +1107,13 @@ def inspect_repository(repo_path: str, base_ref: str | None, config: RunConfig) 
             "verification": str(config.verification.policy),
             "ordering": str(config.optimization.ordering),
             "mode": str(config.optimization.mode),
+        },
+        "gates": {
+            "setup": bool(verification.setup),
+            "build": bool(verification.build),
+            "test": bool(verification.test),
+            "acceptance": bool(verification.has_gates),
+            "coverage_level": verification.coverage_level,
         },
         "findings": findings,
         "blocking": blocking,

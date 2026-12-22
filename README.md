@@ -71,7 +71,10 @@ uv run python examples/demo.py   # end-to-end demo, six PRs, four interaction ty
 ## Configuration
 
 Verification is *declared*, never inferred. RCO will not report `PASS` because it guessed a
-test command — an empty gate list produces `UNRESOLVED`.
+test command — an empty gate list produces `UNRESOLVED`. A `PASS` requires at least one
+acceptance gate: `build` or `test`. `setup` provisions the environment and does not count as a
+verdict, so a setup-only configuration is `UNRESOLVED` and blocks `rco inspect`. A build-only
+configuration is reported as `build-verified` (`tested: false`), not as tested.
 
 ```yaml
 version: 1

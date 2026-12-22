@@ -467,3 +467,54 @@ the OSError kept; a timed-out step records `timed_out=True` and `exit_code=None`
 fields survive serialisation; an old row with `exit_code: 124` is refused on read by the schema
 gate rather than reinterpreted; and a failed fresh re-verification reports its outcome and
 detail alongside `verified: false`.
+
+---
+
+## ADR-019 — Provisioning is not a verdict: PASS requires an acceptance gate
+
+**Decision.** `VerificationConfig.has_gates` asks whether an *acceptance* gate is declared: at
+least one command under `build` or `test`. `setup` provisions the environment and does not count.
+The three states are distinct:
+
+| declared | `has_gates` | `coverage_level` | outcome |
+| --- | --- | --- | --- |
+| `build` and/or `test` | true | `tested` if `test` else `build-verified` | gates decide |
+| `setup` only | false | `none` | `UNRESOLVED`, with a message naming `build`/`test` |
+| nothing | false | `none` | `UNRESOLVED` |
+
+`verify` refuses a setup-only configuration before any command runs, `inspect_repository` reports
+it as blocking (`"only verification.setup is configured: ... not an acceptance gate"`), and
+`run_optimize` produces no verified candidate and exports no ref. A build-only configuration is
+a passing configuration, reported with `coverage_level: "build-verified"` and `tested: false`,
+so the report cannot be read as "tested". `has_any_commands` answers the separate question of
+whether anything will execute.
+
+Whitespace-only or empty commands are rejected by a field validator on `setup`, `build` and
+`test`; a command that executes nothing would otherwise read as a passed gate.
+
+**Reporting.** `base_verification` and `release_candidate` carry `coverage` (which of
+`setup`/`build`/`test` actually executed, derived from recorded steps rather than from the
+configuration) and `coverage_level`. `rco inspect` has a `gates` block with the declared
+booleans, `acceptance` and `coverage_level`, and its text output shows `gates : setup; coverage
+none`. `rco inspect --json` and the report agree on readiness because both read the same
+`has_gates`.
+
+**Reason.** `has_gates` was `bool(setup or build or test)`, so `{"setup": ["true"]}` reported
+PASS: a provisioning step that exited 0 became a "verified" release candidate with nothing
+asserted about it. The same defect reached `inspect` ("ready: yes") and the export path.
+
+**Compatibility.** A configuration that listed its acceptance command under `setup` now reports
+`UNRESOLVED` and blocks inspection. The migration is to move that command to `build` (the code
+compiles) or `test` (behaviour is asserted), which the blocking message and the
+`UNRESOLVED` detail both name. A configuration that names the same command in both `setup` and
+`build`/`test` continues to work unchanged. `inspect --json` gains the `gates` block; existing
+keys are unchanged. Report JSON gains `coverage`/`coverage_level` on `base_verification`, and on
+a verified `release_candidate` also `tested`.
+
+**Test.** `tests/test_gate_semantics.py` (17 cases): setup-only `UNRESOLVED`, no-gates
+`UNRESOLVED`, setup-only blocks inspection and names the migration, setup-only end-to-end
+produces no RC and no exported ref; build-only `build-verified` with test coverage absent, and
+test-only `tested`; all three categories recorded; base verification carries coverage; execution
+order setup -> build -> test with first-failure short circuit; whitespace and blank-in-list
+rejected for each category; inspect and report agree; text output names gates and coverage. The
+pack's `test_rco_10_gates.py` also passes (8 cases).

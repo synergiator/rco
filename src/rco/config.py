@@ -134,6 +134,15 @@ class VerificationConfig(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     retain_worktree: bool = False
 
+    @field_validator("setup", "build", "test")
+    @classmethod
+    def _no_blank_commands(cls, value: list[str]) -> list[str]:
+        """A whitespace-only command is a no-op that would read as a passed gate."""
+        for command in value:
+            if not command.strip():
+                raise ValueError("verification gate commands must not be empty or whitespace")
+        return value
+
     @model_validator(mode="after")
     def _container_needs_image(self) -> VerificationConfig:
         if self.backend is Backend.CONTAINER and not self.image:
@@ -142,7 +151,35 @@ class VerificationConfig(BaseModel):
 
     @property
     def has_gates(self) -> bool:
+        """True when at least one *acceptance* gate is declared.
+
+        ``setup`` provisions the environment and says nothing about the candidate; a
+        setup-only configuration is not a verification. Use ``has_any_commands`` if the
+        question is whether anything will execute.
+        """
+        return bool(self.build or self.test)
+
+    @property
+    def has_any_commands(self) -> bool:
         return bool(self.setup or self.build or self.test)
+
+    @property
+    def acceptance_gates(self) -> tuple[str, ...]:
+        """The declared acceptance categories, in execution order."""
+        return tuple(category for category in ("build", "test") if getattr(self, category))
+
+    @property
+    def coverage_level(self) -> str:
+        """How strong the declared acceptance evidence is.
+
+        ``tested`` — at least one test gate; ``build-verified`` — build only, so the code
+        compiles but no test asserted behaviour; ``none`` — no acceptance gate at all.
+        """
+        if self.test:
+            return "tested"
+        if self.build:
+            return "build-verified"
+        return "none"
 
 
 class BoundSource(StrEnum):

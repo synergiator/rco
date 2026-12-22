@@ -216,15 +216,28 @@ class Verifier:
     # -- public API -------------------------------------------------------------------
 
     def verify(self, worktree: Path) -> GateResult:
-        """Run setup, then build, then test. Stop at the first failing gate."""
+        """Run setup, then build, then test. Stop at the first failing gate.
+
+        PASS requires at least one acceptance gate (``build`` or ``test``). A configuration
+        whose only commands are ``setup`` provisions the environment and is reported as
+        ``UNRESOLVED``, never as a pass.
+        """
         if not self.verification.has_gates:
+            if self.verification.has_any_commands:
+                detail = (
+                    "only setup commands are configured; setup provisions the environment and is "
+                    "not an acceptance gate. Declare verification.build or verification.test, or "
+                    "move a command that does assert the candidate into build/test."
+                )
+            else:
+                detail = (
+                    "no verification gates configured; refusing to report PASS. "
+                    "Declare verification.build or verification.test in the configuration."
+                )
             return GateResult(
                 outcome=Outcome.UNRESOLVED,
                 steps=(),
-                detail=(
-                    "no verification gates configured; refusing to report PASS. "
-                    "Declare verification.setup/build/test in the configuration."
-                ),
+                detail=detail,
             )
 
         started = time.monotonic()
