@@ -70,6 +70,12 @@ def test_setup_only_never_produces_a_verified_candidate(repo_factory, tmp_path):
         output_dir=tmp_path / "out",
     )
     assert report["base_verification"]["outcome"] != str(Outcome.PASS)
+    assert report["base_verification"]["coverage_level"] == "none"
+    assert report["base_verification"]["coverage"] == {
+        "setup": False,
+        "build": False,
+        "test": False,
+    }
     assert report["release_candidate"] is None
     assert report["exported_ref"] is None
     assert report["selected_count"] == 0

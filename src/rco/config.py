@@ -164,11 +164,6 @@ class VerificationConfig(BaseModel):
         return bool(self.setup or self.build or self.test)
 
     @property
-    def acceptance_gates(self) -> tuple[str, ...]:
-        """The declared acceptance categories, in execution order."""
-        return tuple(category for category in ("build", "test") if getattr(self, category))
-
-    @property
     def coverage_level(self) -> str:
         """How strong the declared acceptance evidence is.
 
