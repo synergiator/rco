@@ -103,7 +103,10 @@ Two structural rules follow:
 failure while the cache key was built from the full order (RCO-03). Under this principle the
 requested order is always `Evaluation.candidate`; the failed prefix is a separate field carrying its
 own tree and failed step. The cache key and the candidate must name the same thing, or the cache
-starts answering a question nobody asked.
+starts answering a question nobody asked. For the interaction graph (RCO-19), the same rule makes
+`low-overlap` rank by actual shared-path/hunk/ancestry degree instead of file count, keeps
+`duplicate_patch` a hint rather than semantic equivalence, and keeps every graph edge out of the
+declared relations, proofs and certified bound (ADR-025).
 
 ## 5. One pipeline, several callers with different trust
 

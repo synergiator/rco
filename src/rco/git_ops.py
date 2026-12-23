@@ -167,6 +167,118 @@ def changed_lines(path: str | Path, base_sha: str, head_sha: str) -> int:
     return total
 
 
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def diff_hunks(
+    path: str | Path, base_sha: str, head_sha: str
+) -> dict[str, tuple[tuple[int, int], ...]]:
+    """Changed-line intervals per normalised destination path for ``base...head``.
+
+    Reads ``git diff --unified=0 --no-ext-diff --no-renames`` so hunk ranges are exact and not
+    widened by context. Git reports a rename at its destination with ``--no-renames`` as a
+    delete/add; the graph treats those as ordinary paths. Binary files carry no hunk lines and
+    therefore no intervals (the interaction module records that as unknown rather than empty).
+    """
+    completed = run_git(
+        [
+            "diff",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            f"{base_sha}...{head_sha}",
+        ],
+        path,
+        check=False,
+    )
+    if completed.returncode != 0:
+        return {}
+    spans: dict[str, list[tuple[int, int]]] = {}
+    current: str | None = None
+    header_old = False
+    in_hunk = False
+    for line in completed.stdout.splitlines():
+        if line.startswith("diff --git "):
+            # A new file block: headers may follow; content lines inside a previous hunk could
+            # themselves start with ``--- `` or ``+++ `` and must not be read as headers.
+            header_old = False
+            in_hunk = False
+            current = None
+            continue
+        if not in_hunk and line.startswith("--- "):
+            header_old = True
+            continue
+        if not in_hunk and header_old and line.startswith("+++ "):
+            target = line[4:].strip()
+            current = None if target == "/dev/null" else target.removeprefix("b/")
+            header_old = False
+            continue
+        if line.startswith("@@"):
+            in_hunk = current is not None
+            if current is None:
+                continue
+        if not in_hunk or current is None:
+            continue
+        match = _HUNK.match(line)
+        if not match:
+            continue
+        start = int(match.group(3))
+        count = int(match.group(4)) if match.group(4) is not None else 1
+        # A pure deletion has an empty new range anchored at ``start``; overlap is still
+        # meaningful at the deletion point.
+        end = start if count <= 0 else start + count - 1
+        spans.setdefault(current, []).append((start, end))
+    return {key: tuple(value) for key, value in sorted(spans.items())}
+
+
+def binary_changed_files(path: str | Path, base_sha: str, head_sha: str) -> tuple[str, ...]:
+    """Paths whose ``base...head`` diff is binary (``git diff --numstat`` reports ``-`` counts)."""
+    completed = run_git(
+        ["diff", "--numstat", "--no-renames", f"{base_sha}...{head_sha}"], path, check=False
+    )
+    if completed.returncode != 0:
+        return ()
+    binary: list[str] = []
+    for line in completed.stdout.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[0] == "-" and parts[1] == "-":
+            binary.append(parts[2].strip())
+    return tuple(sorted(binary))
+
+
+def patch_id(path: str | Path, base_sha: str, head_sha: str) -> str:
+    """Stable patch identity for ``base...head``, or ``""`` when the diff is empty/unavailable.
+
+    ``git patch-id --stable`` hashes the diff content ignoring line numbers and whitespace in
+    the commit header, so two PRs repeating the same change get the same id. Equal ids are a
+    *duplicate patch* hint, never semantic equivalence or an automatic exclusion.
+    """
+    diff = run_git(
+        ["diff", "--no-color", "--no-ext-diff", "--no-renames", f"{base_sha}...{head_sha}"],
+        path,
+        check=False,
+    )
+    if diff.returncode != 0 or not diff.stdout.strip():
+        return ""
+    hashed = run_git(["patch-id", "--stable"], path, input_text=diff.stdout, check=False)
+    if hashed.returncode != 0:
+        return ""
+    first = (hashed.stdout or "").strip().splitlines()
+    return first[0].split()[0] if first else ""
+
+
+def ancestor_heads(path: str | Path, base_sha: str, head_sha: str) -> frozenset[str]:
+    """Commit shas on the ``base..head`` history, including ``head`` itself.
+
+    Used to detect stacked PRs: a PR whose head commit appears in another PR's ancestry.
+    """
+    completed = run_git(["rev-list", f"{base_sha}..{head_sha}"], path, check=False)
+    if completed.returncode != 0:
+        return frozenset()
+    return frozenset(line.strip() for line in completed.stdout.splitlines() if line.strip())
+
+
 _PR_ID = re.compile(r"(\d+)")
 
 

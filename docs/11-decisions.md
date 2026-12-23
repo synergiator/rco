@@ -781,3 +781,53 @@ only the worktree mounted, no secret/token/socket/home), root host never maps to
 container, engine process environment allowlist, host hook/fsmonitor/global-config non-execution,
 and global-config isolation of Git plumbing. The pack's `test_rco_08_security.py` passes 8/8 (8
 failed on `main`).
+
+---
+
+## ADR-025 — A deterministic PR interaction graph informs ordering and diagnostics, never the proof
+
+**Decision.** A new `rco.interaction` module builds a sparse, deterministic interaction graph over
+the snapshot's canonical PR ids. Files are normalised (forward slashes, no `./` or redundant
+separators) and inverted into a path -> PR index, so only PR pairs sharing an indexed path become
+edges; file fanout (`MAX_FILE_FANOUT`, default 32) and total edge count (`MAX_EDGES`, default
+20 000) are capped and every truncation is recorded on the graph and in its summary. Edge kinds
+are `shared_file`, `shared_build_file`, `shared_hunk`, `stacked` and `duplicate_patch`, each with a
+weight, `source`, `confidence: heuristic` and provenance (paths, hunks, patch id or
+ancestor/descendant). For a pair the strongest observed kind names the edge and the provenance
+lists the contributing files.
+
+When the snapshot's repository is materialised and the queue is within `MAX_GIT_HINT_PRS`
+(100), the graph additionally reads `git diff --unified=0 --no-renames` hunks, binary paths via
+`--numstat`, `git patch-id --stable` identity and `base..head` ancestry. Unknown facts are
+explicit in `unknown` per PR: missing `changed_files`, binary files (no parseable hunks), and
+unavailable patch/ancestry hints on synthetic or oversized snapshots. Renames are left to Git's
+reported paths; duplicate-patch identity is a hint, never semantic equivalence, and supersession
+is not inferred as a separate relation kind. Stacked ancestry is distinguished from identical head
+commits, which are duplicate patches.
+
+`_baseline_orders`' `low-overlap` now ranks by the graph's actual overlap -- distinct neighbours,
+then summed strongest incident weight, then canonical order -- preserving `fifo` and `small-diff`
+unchanged; `stacked-order` is added when ancestry edges exist. `adaptive_search` builds the graph
+once, publishes `SearchResult.interaction_graph` and `report["search"]["interaction_graph"]`
+(`heuristic: true`), and passes it to the baseline orders. Graph edges never enter declared
+relations, proofs, pruning or the certified bound, and no PR is automatically excluded, including
+a duplicate patch.
+
+**Reason.** `low-overlap` sorted by `len(changed_files)`, so a PR touching ten unrelated files
+ranked behind two PRs editing the same one file -- the heuristic measured diff size, not overlap.
+The pack's `test_rco_19_overlap.py` failed 1 of 2 on `main` (`('2', '3', '1')` ranked PR 1 last).
+
+**Compatibility.** `_baseline_orders` gains an optional `graph` keyword and identical output for
+`fifo`/`small-diff`; `stacked-order` appears only with observed ancestry. `SearchResult` gains
+`interaction_graph` (default `{}`), and reports gain `search.interaction_graph`. No evidence
+schema change: the graph is heuristic and never part of a cache key or proof. Large queues fall
+back to path-only hints rather than spawning per-PR Git batches.
+
+**Test.** `tests/test_interaction_graph.py` (20 cases): actual-degree ranking with documented
+canonical tie-break, stable ranking, disjoint paths, missing metadata, typed build-file edges and
+provenance, path normalisation, overlapping versus disjoint hunks in a real Git fixture,
+header-looking hunk content, binary and rename handling, duplicate heads versus stacked ancestry,
+no automatic removal, overlapping passing pair and rescued triple still found with graph edges
+present, heuristic edges absent from proofs, 400-PR sparse input, fanout/edge caps, stacked order
+and neighbourhood hints, and published diagnostics. The pack's `test_rco_19_overlap.py` passes
+2/2 (1 failed on `main`).
