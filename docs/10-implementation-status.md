@@ -141,6 +141,13 @@ below it is `FEASIBLE` with the largest open level as its upper bound. A timeout
 level as the pass opens nothing: that size is achieved by the pass and everything above it was
 closed separately.
 
+**Interaction graph.** Baseline orderings use a deterministic sparse PR interaction graph
+(ADR-025): shared normalised paths, shared build/dependency files, overlapping diff hunks,
+duplicate `patch-id` identity and stacked ancestry are typed edges with provenance, unknown
+metadata is explicit and fanout/edge caps bound work. `low-overlap` ranks by actual overlap degree
+and weight, not by file count. The graph is heuristic: it proposes orders and feeds
+`search.interaction_graph`, and never prunes a candidate, enters a proof or changes the bound.
+
 **Determinism.** Candidate generation is seeded; evaluation batches are level-synchronous and
 results are consumed in submission order, so worker completion order cannot change a decision.
 Parallelism exists only inside `parallel_prefetch`.
@@ -154,19 +161,20 @@ instances.
 
 Host: Linux, Python 3.12.3, Git 2.43.0, uv 0.10.2.
 
-Test suite: **567 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
+Test suite: **587 tests, 1 skipped** — unit (`test_models.py`), CLI contract (`test_cli.py`),
 real-Git integration (`test_integration.py`), runtime behaviour (`test_runtime.py`), container
 backend (`test_container.py`, skipped without an engine), property tests against the exhaustive
 reference (`test_properties.py`), the provider seam (`test_providers.py`), the CP-SAT bound
 (`test_solver.py`), GitHub ingestion (`test_github_provider.py`) and the review-pack regression
 suites (`test_evidence_identity.py`, `test_prefix_identity.py`, `test_failure_classification.py`,
 `test_gate_semantics.py`, `test_budget_ledger.py`, `test_evaluation_pipeline.py`,
-`test_base_attempts.py`, `test_fresh_recovery.py`, `test_execution_hardening.py`). The single skip
+`test_base_attempts.py`, `test_fresh_recovery.py`, `test_execution_hardening.py`,
+`test_interaction_graph.py`). The single skip
 is the live-network test, which is opt-in via `RCO_NETWORK=1`.
 
 ```
 $ uv run pytest -q
-567 passed, 1 skipped in 153.80s (0:02:33)
+587 passed, 1 skipped in 215.22s (0:03:35)
 
 $ uv run ruff check .
 All checks passed!
@@ -179,10 +187,10 @@ stronger bound.
 
 | run | selected | upper bound | status | evaluations |
 | --- | --- | --- | --- | --- |
-| interactions, `final` + `canonical` | 4 of 6 | 4 (solver, 12 certified) | `OPTIMAL` | 36 |
-| interactions, `final` + `permutation` | 4 of 6 | 6 (0 certified, 78 heuristic) | `FEASIBLE` | 133 |
-| interactions, `incremental` + `canonical` | 3 of 6 | 3 (solver, 30 certified) | `OPTIMAL` | 49 |
-| interactions, `incremental` + `permutation` | 4 of 6 | 6 (0 certified, 82 heuristic) | `FEASIBLE` | 131 |
+| interactions, `final` + `canonical` | 4 of 6 | 4 (solver, 14 certified) | `OPTIMAL` | 36 |
+| interactions, `final` + `permutation` | 4 of 6 | 6 (0 certified, 88 heuristic) | `FEASIBLE` | 131 |
+| interactions, `incremental` + `canonical` | 3 of 6 | 3 (solver, 31 certified) | `OPTIMAL` | 49 |
+| interactions, `incremental` + `permutation` | 4 of 6 | 6 (0 certified, 92 heuristic) | `FEASIBLE` | 129 |
 | repair, `exact` | 3 of 3 | 3 | `OPTIMAL` | 1 |
 
 The canonical `final` run is now `OPTIMAL`: the certified bound of 4 meets the verified

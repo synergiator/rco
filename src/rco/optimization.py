@@ -502,6 +502,8 @@ class SearchResult:
     #: Every distinct passing ordered candidate the search observed, in observation order.
     #: Final verification walks these ranked, so a contradicted incumbent has fallbacks.
     witnesses: list[Evaluation] = field(default_factory=list)
+    #: Heuristic interaction-graph summary (RCO-19). Never proof evidence.
+    interaction_graph: dict[str, Any] = field(default_factory=dict)
 
     def note_witness(self, evaluation: Evaluation) -> None:
         """Record a passing observation once, by ordered identity."""
@@ -719,21 +721,37 @@ def greedy_prefix_search(
     return result
 
 
-def _baseline_orders(ids: Sequence[str], snapshot: Snapshot) -> dict[str, tuple[str, ...]]:
-    """Deterministic alternative orderings used as baselines."""
+def _baseline_orders(
+    ids: Sequence[str],
+    snapshot: Snapshot,
+    *,
+    graph: Any | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Deterministic alternative orderings used as baselines.
+
+    ``low-overlap`` ranks by the interaction graph's actual overlap degree and weight, not by
+    file count: a PR touching ten unique files has no overlap and ranks ahead of PRs sharing one
+    file. Ties break canonically. The graph is heuristic and only orders proposals; it never
+    prunes a candidate. ``stacked-order`` is added when the graph observes ancestry edges.
+    """
     by_id = snapshot.by_id
     canonical = snapshot.canonical(ids)
     small_first = tuple(
         sorted(canonical, key=lambda pr: (by_id[pr].changed_lines, by_id[pr].id.zfill(12)))
     )
-    few_files_first = tuple(
-        sorted(canonical, key=lambda pr: (len(by_id[pr].changed_files), by_id[pr].id.zfill(12)))
-    )
-    return {
+    if graph is None:
+        from rco.interaction import build_interaction_graph
+
+        graph = build_interaction_graph(snapshot, include_git_hints=False)
+    low_overlap = graph.low_overlap_order(canonical)
+    orders: dict[str, tuple[str, ...]] = {
         "fifo": tuple(canonical),
         "small-diff": small_first,
-        "low-overlap": few_files_first,
+        "low-overlap": low_overlap,
     }
+    if any(edge.kind == "stacked" for edge in graph.edges):
+        orders["stacked-order"] = graph.stacked_order(canonical)
+    return orders
 
 
 # --------------------------------------------------------------------------------------
@@ -1142,6 +1160,10 @@ def adaptive_search(
     observations: list[FailureObservation] = []
     bound = compute_bound(canonical, relations, config=config, canonical=canonical)
     result = SearchResult(status=Status.UNKNOWN, upper_bound=bound.value, bound=bound)
+    from rco.interaction import build_interaction_graph
+
+    graph = build_interaction_graph(snapshot, include_git_hints=True)
+    result.interaction_graph = graph.summary()
     missing = unresolved_must_include(relations, canonical)
     if missing:
         result.status = Status.INFEASIBLE
@@ -1276,8 +1298,9 @@ def adaptive_search(
                 }
             )
 
-    # 2. Greedy incumbents over deterministic alternative orderings.
-    for name, order in _baseline_orders(whole or canonical, snapshot).items():
+    # 2. Greedy incumbents over deterministic alternative orderings. The interaction graph is
+    # heuristic: it ranks orders and publishes diagnostics, and never prunes or proves anything.
+    for name, order in _baseline_orders(whole or canonical, snapshot, graph=graph).items():
         checkpoint(f"greedy:{name}")
         if spent():
             break

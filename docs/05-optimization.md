@@ -27,6 +27,17 @@ Use Boolean x_i and maximize Σ x_i in CP-SAT. Support incompatibilities (x_a+x_
 5. Use Delta Debugging to minimize observed failures, update evidence, and learn hypotheses. Explore repair-by-inclusion as well as removal. Continue until proof or budget exhaustion.
 6. Cache evaluations and preserve the best verified candidate. Optional beam/local search variants are heuristics, never proof by themselves.
 
+## Interaction graph
+
+A deterministic, sparse PR interaction graph (`rco.interaction`) supplies ranking and proposal
+hints: shared normalised paths, shared build/dependency files, overlapping diff hunks, duplicate
+patch identity and stacked ancestry, with edge kind, weight, source, confidence and provenance.
+`low-overlap` orders by actual overlap degree and weight with canonical tie-breaks; `small-diff`
+is preserved. Edges are heuristic and never become certified incompatibilities, never prune a
+feasible superset and never enter the bound. Missing metadata (no changed files, binary hunks or
+unavailable Git facts) is explicit, and fanout/edge caps bound work on large queues. See
+[`11-decisions.md`](11-decisions.md) ADR-025.
+
 ## Non-monotonicity and no-goods
 
 Examples: `{A,B}` fails but `{A,B,C}` passes; `{A}` and `{B}` fail but `{A,B}` passes. A minimized observed failing set is not a universally incompatible group. A conclusive failure under canonical ordering can exclude only the tested assignment by default:
