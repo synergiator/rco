@@ -114,6 +114,35 @@ def test_non_conflict_merge_error_is_not_conclusive(
     assert stderr.split()[0] in result.detail or "merge" in result.detail
 
 
+@pytest.mark.parametrize("failure", ["signal", "timeout"])
+def test_interrupted_merge_is_infrastructure_and_not_conclusive(
+    repo_factory, tmp_path, monkeypatch, failure
+):
+    """A timeout, cancellation or signal during merge must never look like a conflict."""
+    repo = repo_factory(fixtures.build_all_compatible)
+    snapshot = git_ops.snapshot_local(repo.path)
+    real = git_ops.run_git
+
+    def fake(args, cwd, **kwargs):
+        if args[0] == "merge" and "--no-ff" in args:
+            if failure == "timeout":
+                raise git_ops.GitInterrupted("git merge timed out")
+            return subprocess.CompletedProcess(args, -15, "", "terminated")
+        return real(args, cwd, **kwargs)
+
+    monkeypatch.setattr(git_ops, "run_git", fake)
+    cfg = config()
+    with Store(tmp_path / "state.sqlite3") as store:
+        evaluator = CandidateEvaluator(
+            snapshot=snapshot, config=cfg, store=store,
+            verifier=Verifier(cfg), work_root=tmp_path / "work",
+        )
+        result = evaluator(("1",))
+    assert result.outcome is Outcome.INFRASTRUCTURE_FAILURE
+    assert result.conclusive_failure is False
+    assert result.merge_states[-1]["conflict_files"] == []
+
+
 def test_git_merge_failure_keeps_raw_return_code(repo_factory, tmp_path, monkeypatch):
     """The diagnostic must carry the return code, so a human can tell what actually happened."""
     repo = repo_factory(fixtures.build_all_compatible)

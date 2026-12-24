@@ -21,6 +21,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from rco.config import (
     ALLOWED_RUNTIME_ENV,
@@ -32,6 +33,8 @@ from rco.config import (
 from rco.models import Outcome, StepResult
 
 LOG_TAIL_CHARS = 4000
+#: Hard cap on bytes kept from each captured stream; older bytes are dropped while draining.
+LOG_CAPTURE_LIMIT_BYTES = 4096
 
 #: Bounded helper timeouts: cleanup must never hang or mask the original step outcome.
 CLEANUP_TIMEOUT_SECONDS = 10
@@ -294,9 +297,94 @@ class GateResult:
     duration_ms: int = 0
 
 
+class _BoundedCapture:
+    """Keep only the last ``limit`` bytes and record how much was dropped."""
+
+    def __init__(self, limit: int = LOG_CAPTURE_LIMIT_BYTES) -> None:
+        self.limit = limit
+        self._buffer = bytearray()
+        self._lock = threading.Lock()
+        self.dropped_bytes = 0
+        self.dropped_lines = 0
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        with self._lock:
+            self._buffer.extend(chunk)
+            overflow = len(self._buffer) - self.limit
+            if overflow > 0:
+                dropped = bytes(self._buffer[:overflow])
+                del self._buffer[:overflow]
+                self.dropped_bytes += len(dropped)
+                self.dropped_lines += dropped.count(b"\n")
+
+    def text(self) -> str:
+        with self._lock:
+            data = bytes(self._buffer)
+            dropped_bytes = self.dropped_bytes
+            dropped_lines = self.dropped_lines
+        body = data.decode("utf-8", errors="replace").strip()
+        if not dropped_bytes:
+            return body
+        dropped = f"{dropped_bytes} bytes"
+        if dropped_lines:
+            dropped += f", {dropped_lines} lines"
+        marker = f"[... output truncated: {dropped} dropped ...]"
+        return f"{marker}\n{body}" if body else marker
+
+
+def _start_reader(stream: Any, capture: _BoundedCapture) -> threading.Thread:
+    def pump() -> None:
+        try:
+            while chunk := stream.read(65536):
+                capture.feed(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                stream.close()
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    return thread
+
+
+class _BoundedPipe:
+    """An OS pipe drained concurrently so a chatty child cannot block or grow memory."""
+
+    def __init__(self) -> None:
+        read_fd, write_fd = os.pipe()
+        self._writer = os.fdopen(write_fd, "wb", buffering=0)
+        self.capture = _BoundedCapture()
+        self._reader = _start_reader(os.fdopen(read_fd, "rb"), self.capture)
+
+    @property
+    def writer(self) -> Any:
+        return self._writer
+
+    def finish(self, fallback: str | None = None) -> str:
+        if fallback:
+            self.capture.feed(fallback.encode("utf-8", errors="replace"))
+        with contextlib.suppress(OSError):
+            self._writer.close()
+        self._reader.join(timeout=STOP_GRACE_SECONDS)
+        return self.capture.text()
+
+
+def _combined(stdout: str, stderr: str) -> str:
+    return "\n".join(part for part in (stdout, stderr) if part)
+
+
 def _tail(text: str) -> str:
     text = text.strip()
-    return text[-LOG_TAIL_CHARS:] if len(text) > LOG_TAIL_CHARS else text
+    if len(text) <= LOG_TAIL_CHARS:
+        return text
+    dropped = len(text) - LOG_TAIL_CHARS
+    return (
+        f"[... output truncated: {dropped} characters dropped ...]\n"
+        + text[-LOG_TAIL_CHARS:]
+    )
 
 
 def _actionable_stderr(prefix: str, stderr: str) -> bool:
@@ -552,7 +640,15 @@ class Verifier:
             ("test", self.verification.test),
         ):
             for index, command in enumerate(commands, start=1):
-                step = self._run_step(worktree, category, index, command)
+                try:
+                    step = self._run_step(worktree, category, index, command)
+                except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                    return GateResult(
+                        outcome=Outcome.INFRASTRUCTURE_FAILURE,
+                        steps=tuple(steps),
+                        detail=f"{category} step {index} was interrupted: {exc}",
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
                 steps.append(step)
                 if step.timed_out:
                     # Recorded by the verifier when its own timeout fired. A command that
@@ -693,7 +789,6 @@ class Verifier:
                 cwd=str(worktree),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
                 env=self._base_env(),
                 start_new_session=os.name == "posix",
             )
@@ -707,34 +802,40 @@ class Verifier:
                 log_tail=str(exc),
                 start_failed=True,
             )
-        try:
-            stdout, stderr = process.communicate(
-                timeout=self.verification.timeout_seconds
+        stdout_capture = _BoundedCapture()
+        stderr_capture = _BoundedCapture()
+        readers = [
+            _start_reader(process.stdout, stdout_capture),
+            _start_reader(process.stderr, stderr_capture),
+        ]
+
+        def finish_log() -> str:
+            for reader in readers:
+                reader.join(timeout=STOP_GRACE_SECONDS)
+            return self._redact(
+                _combined(stdout_capture.text(), stderr_capture.text())
             )
+
+        try:
+            process.wait(timeout=self.verification.timeout_seconds)
         except subprocess.TimeoutExpired:
             _terminate_local_process(process)
-            try:
-                stdout, stderr = process.communicate(timeout=STOP_GRACE_SECONDS)
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                stdout, stderr = "", ""
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=STOP_GRACE_SECONDS)
             return StepResult(
                 name=f"{category}-{index}",
                 category=category,
                 command=command,
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                log_tail=self._redact(
-                    _tail(
-                        (stdout or "")
-                        + ("\n" + stderr if stderr else "")
-                    )
-                ),
+                log_tail=finish_log(),
                 timed_out=True,
             )
         except BaseException:
             _terminate_local_process(process)
             with contextlib.suppress(BaseException):
-                process.communicate(timeout=STOP_GRACE_SECONDS)
+                process.wait(timeout=STOP_GRACE_SECONDS)
+            finish_log()
             raise
         return StepResult(
             name=f"{category}-{index}",
@@ -742,12 +843,7 @@ class Verifier:
             command=command,
             exit_code=process.returncode,
             duration_ms=int((time.monotonic() - started) * 1000),
-            log_tail=self._redact(
-                _tail(
-                    (stdout or "")
-                    + ("\n" + stderr if stderr else "")
-                )
-            ),
+            log_tail=finish_log(),
         )
 
     def _container_argv(
@@ -819,11 +915,14 @@ class Verifier:
             category=category,
             container_name=container_name,
         )
+        out_pipe = _BoundedPipe()
+        err_pipe = _BoundedPipe()
         try:
             completed = subprocess.run(
                 argv,
                 cwd=str(worktree),
-                capture_output=True,
+                stdout=out_pipe.writer,
+                stderr=err_pipe.writer,
                 text=True,
                 env=_engine_env(),
                 timeout=self.verification.timeout_seconds,
@@ -831,6 +930,8 @@ class Verifier:
             )
         except subprocess.TimeoutExpired:
             warnings = self._cleanup_container(engine, container_name)
+            out_pipe.finish()
+            err_pipe.finish()
             return StepResult(
                 name=f"{category}-{index}",
                 category=category,
@@ -842,6 +943,8 @@ class Verifier:
                 warnings=warnings,
             )
         except OSError as exc:
+            out_pipe.finish()
+            err_pipe.finish()
             warnings = self._cleanup_container(engine, container_name)
             return StepResult(
                 name=f"{category}-{index}",
@@ -856,16 +959,20 @@ class Verifier:
         except BaseException:
             # Cancellation and any other exception: remove only the container this run owns,
             # then let the original exception propagate unchanged.
+            out_pipe.finish()
+            err_pipe.finish()
             self._cleanup_container(engine, container_name)
             raise
-        if completed.returncode != 0 and _actionable_stderr("container", completed.stderr):
+        stdout = out_pipe.finish(completed.stdout)
+        stderr = err_pipe.finish(completed.stderr)
+        if completed.returncode != 0 and _actionable_stderr("container", stderr):
             return StepResult(
                 name=f"{category}-{index}",
                 category=category,
                 command=command,
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                log_tail=_tail(completed.stderr),
+                log_tail=stderr,
                 start_failed=True,
             )
         return StepResult(
@@ -874,10 +981,5 @@ class Verifier:
             command=command,
             exit_code=completed.returncode,
             duration_ms=int((time.monotonic() - started) * 1000),
-            log_tail=self._redact(
-                _tail(
-                    (completed.stdout or "")
-                    + ("\n" + completed.stderr if completed.stderr else "")
-                )
-            ),
+            log_tail=self._redact(_combined(stdout, stderr)),
         )
