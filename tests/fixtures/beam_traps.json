@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "traps": [
+    {
+      "name": "grouped_prs_need_joint_inclusion",
+      "description": "Greedy plus single-PR repair-by-inclusion stalls at {1,2}: the declared group {3,4} cannot be entered one PR at a time and 5 fails. A bounded beam proposes the group move {1,2,3,4} and escapes.",
+      "ids": ["1", "2", "3", "4", "5"],
+      "initial": ["1", "2"],
+      "relations": {
+        "must_include": [], "must_exclude": [], "incompatible": [],
+        "dependencies": [], "groups": [["3", "4"]]
+      },
+      "passing_subsets": [["1", "2"], ["1", "2", "3", "4"]],
+      "greedy_order": ["1", "2", "3", "4", "5"],
+      "greedy_expected": ["1", "2"],
+      "random_seed": 1,
+      "random_samples": 4,
+      "random_expected": ["1", "2"],
+      "beam_config": {
+        "beam_width": 2, "neighborhood_size": 8, "seed": 0, "max_steps": 2
+      },
+      "beam_expected": ["1", "2", "3", "4"],
+      "independent_upper_bound": 5,
+      "expected_gain_over_greedy": 2,
+      "expected_gain_over_random": 2
+    }
+  ]
+}

@@ -7,6 +7,7 @@ failed and inconclusive candidates remain available as exploration parents.
 
 from __future__ import annotations
 
+import random
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
@@ -23,6 +24,7 @@ from rco.search.neighborhood import (
 
 DEFAULT_BEAM_WIDTH = 4
 DEFAULT_BEAM_STEPS = 8
+DEFAULT_RANDOM_SAMPLES = 16
 _EVIDENCE_PASS_WEIGHT = 1.0
 _EVIDENCE_FAILURE_PENALTY = 0.5
 _EVIDENCE_CAP = 2.0
@@ -143,12 +145,35 @@ def beam_search(
     max_steps: int | None = None,
     budget: int = 0,
     deadline: Callable[[], bool] | None = None,
+    strategy: str = "beam",
+    order: Sequence[str] | None = None,
+    samples: int | None = None,
 ) -> BeamResult:
     """Run the opt-in beam driver, or return a no-op result when disabled.
 
     ``beam_width`` bounds the retained frontier and ``neighborhood_size`` bounds candidates per
     step and the generator budget per parent. ``max_steps`` bounds retained trace and seen keys.
     """
+    if strategy.lower() != "beam":
+        return strategy_search(
+            strategy,
+            ids,
+            snapshot=snapshot,
+            evaluate=evaluate,
+            relations=relations,
+            interaction=interaction,
+            config=config,
+            enabled=enabled,
+            initial=initial,
+            beam_width=beam_width,
+            neighborhood_size=neighborhood_size,
+            seed=seed,
+            max_steps=max_steps,
+            order=order,
+            samples=samples,
+            budget=budget,
+            deadline=deadline,
+        )
     settings = config or BeamConfig()
     active = settings.enabled if enabled is None else enabled
     if not active:
@@ -274,3 +299,193 @@ def beam_search(
     result.evaluations = ledger.logical
     result.status = Status.FEASIBLE if result.incumbent is not None else Status.UNKNOWN
     return result
+
+
+
+
+def _strategy_ids(ids: Sequence[str] | None, snapshot: Snapshot | None) -> list[str]:
+    if snapshot is not None:
+        return list(snapshot.canonical_ids) if ids is None else list(snapshot.canonical(ids))
+    if ids is None:
+        raise ValueError("search needs candidate ids or a snapshot")
+    return list(dict.fromkeys(ids))
+
+
+def _adopt(incumbent: Evaluation | None, evaluation: Evaluation) -> Evaluation:
+    if incumbent is None or len(evaluation.candidate.ordered_ids) > len(
+        incumbent.candidate.ordered_ids
+    ):
+        return evaluation
+    return incumbent
+
+
+def _frontier(kind: str, incumbent: Evaluation | None) -> tuple[BeamNode, ...]:
+    if incumbent is None:
+        return ()
+    node = BeamNode(
+        ids=canonical_subset(incumbent.candidate.ordered_ids),
+        kind=kind, outcome=incumbent.outcome, evaluation=incumbent,
+    )
+    return (node,)
+
+
+def _finish(
+    result: BeamResult, ledger: BudgetLedger, trace: list[BeamStep],
+    incumbent: Evaluation | None, frontier: tuple[BeamNode, ...],
+) -> BeamResult:
+    result.incumbent, result.trace, result.frontier = incumbent, tuple(trace), frontier
+    result.evaluations = ledger.logical
+    result.status = Status.FEASIBLE if incumbent is not None else Status.UNKNOWN
+    if ledger.exhausted() and result.stop_reason == "finished":
+        result.stop_reason = "deadline" if ledger.deadline_reached() else "budget_exhausted"
+    return result
+
+
+def greedy_search(
+    ids: Sequence[str] | None = None, *, snapshot: Snapshot | None = None,
+    evaluate: Evaluator | None = None, relations: Relations | None = None,
+    initial: Iterable[str] = (), order: Sequence[str] | None = None,
+    config: BeamConfig | None = None, enabled: bool | None = None,
+    seed: int | None = None, budget: int = 0,
+    deadline: Callable[[], bool] | None = None,
+) -> BeamResult:
+    """Deterministic greedy baseline plus single-PR repair-by-inclusion (no optimality claim)."""
+    if not (True if enabled is None else enabled):
+        return BeamResult(enabled=False, stop_reason="disabled")
+    if evaluate is None:
+        raise ValueError("greedy search needs an evaluator when enabled")
+    canonical = _strategy_ids(ids, snapshot)
+    universe, declared = set(canonical), relations or Relations()
+    checked = checked_evaluator(evaluate)
+    result = BeamResult(enabled=True, stop_reason="finished")
+    ledger = BudgetLedger(limit=budget, deadline=deadline, sink=None)
+    trace: list[BeamStep] = []
+    accepted = [pr for pr in canonical_subset(initial) if pr in universe]
+    incumbent: Evaluation | None = None
+    if accepted and not ledger.exhausted():
+        evaluation = ledger.submit(checked, tuple(accepted))
+        if evaluation is not None and evaluation.passed:
+            incumbent = evaluation
+        else:
+            accepted = []
+    walk, depth, improved = (canonical if order is None else list(order)), 0, True
+    while improved and not ledger.exhausted():
+        improved, evaluated, parent = False, [], subset_key(accepted)
+        for pr_id in walk:
+            if pr_id in accepted or pr_id not in universe or pr_id in declared.must_exclude:
+                continue
+            trial = canonical_subset((*accepted, pr_id))
+            if not declared.admissible(trial):
+                continue
+            if ledger.exhausted():
+                break
+            evaluation = ledger.submit(checked, trial)
+            if evaluation is None:
+                break
+            evaluated.append(subset_key(trial))
+            if evaluation.passed:
+                accepted, improved = list(trial), True
+                incumbent = _adopt(incumbent, evaluation)
+        if evaluated:
+            trace.append(BeamStep(depth, (parent,), tuple(evaluated), (subset_key(accepted),)))
+            depth += 1
+    return _finish(result, ledger, trace, incumbent, _frontier("greedy", incumbent))
+
+
+def random_search(
+    ids: Sequence[str] | None = None, *, snapshot: Snapshot | None = None,
+    evaluate: Evaluator | None = None, relations: Relations | None = None,
+    initial: Iterable[str] = (), config: BeamConfig | None = None,
+    enabled: bool | None = None, seed: int | None = None, samples: int | None = None,
+    budget: int = 0, deadline: Callable[[], bool] | None = None,
+) -> BeamResult:
+    """Seeded random-subset baseline for ablation; deterministic for a fixed seed."""
+    if not (True if enabled is None else enabled):
+        return BeamResult(enabled=False, stop_reason="disabled")
+    if evaluate is None:
+        raise ValueError("random search needs an evaluator when enabled")
+    settings = config or BeamConfig()
+    chosen_seed = settings.seed if seed is None else seed
+    count = DEFAULT_RANDOM_SAMPLES if samples is None else samples
+    if count < 0:
+        raise ValueError("samples must not be negative")
+    canonical = _strategy_ids(ids, snapshot)
+    universe, declared = set(canonical), relations or Relations()
+    checked = checked_evaluator(evaluate)
+    result = BeamResult(enabled=True, stop_reason="finished")
+    ledger = BudgetLedger(limit=budget, deadline=deadline, sink=None)
+    trace: list[BeamStep] = []
+    seen: set[str] = set()
+    incumbent: Evaluation | None = None
+    initial_ids = canonical_subset(pr for pr in initial if pr in universe)
+    if initial_ids and not ledger.exhausted():
+        evaluation = ledger.submit(checked, initial_ids)
+        if evaluation is not None:
+            key = subset_key(initial_ids)
+            seen.add(key)
+            if evaluation.passed:
+                incumbent = evaluation
+            trace.append(BeamStep(0, (), (key,), (key,)))
+    rng = random.Random(chosen_seed)
+    for sample_index in range(count):
+        if ledger.exhausted() or not canonical:
+            break
+        subset = canonical_subset(rng.sample(canonical, k=rng.randint(1, len(canonical))))
+        key = subset_key(subset)
+        if key in seen or not declared.admissible(subset):
+            continue
+        seen.add(key)
+        evaluation = ledger.submit(checked, subset)
+        if evaluation is None:
+            break
+        trace.append(BeamStep(sample_index + 1, (), (key,), (key,)))
+        if evaluation.passed:
+            incumbent = _adopt(incumbent, evaluation)
+    return _finish(result, ledger, trace, incumbent, _frontier("random", incumbent))
+
+
+STRATEGIES = {"beam": beam_search, "greedy": greedy_search, "random": random_search}
+
+
+def available_strategies() -> tuple[str, ...]:
+    return tuple(STRATEGIES)
+
+
+def strategy_search(
+    strategy: str = "beam", ids: Sequence[str] | None = None, *,
+    snapshot: Snapshot | None = None, evaluate: Evaluator | None = None,
+    relations: Relations | None = None, interaction: InteractionGraph | None = None,
+    config: BeamConfig | None = None, enabled: bool | None = None,
+    initial: Iterable[str] = (), beam_width: int | None = None,
+    neighborhood_size: int | None = None, seed: int | None = None,
+    max_steps: int | None = None, order: Sequence[str] | None = None,
+    samples: int | None = None, budget: int = 0,
+    deadline: Callable[[], bool] | None = None,
+) -> BeamResult:
+    """Select ``beam``, ``greedy`` or ``random`` for ablation runs."""
+    name = strategy.lower()
+    if name == "beam":
+        return beam_search(
+            ids, snapshot=snapshot, evaluate=evaluate, relations=relations,
+            interaction=interaction, config=config, enabled=enabled, initial=initial,
+            beam_width=beam_width, neighborhood_size=neighborhood_size, seed=seed,
+            max_steps=max_steps, budget=budget, deadline=deadline,
+        )
+    if name == "greedy":
+        return greedy_search(
+            ids, snapshot=snapshot, evaluate=evaluate, relations=relations,
+            initial=initial, order=order, config=config, enabled=enabled, seed=seed,
+            budget=budget, deadline=deadline,
+        )
+    if name == "random":
+        return random_search(
+            ids, snapshot=snapshot, evaluate=evaluate, relations=relations,
+            initial=initial, config=config, enabled=enabled, seed=seed,
+            samples=samples, budget=budget, deadline=deadline,
+        )
+    raise ValueError(f"unknown search strategy: {strategy!r}")
+
+
+run_strategy = strategy_search
+greedy_baseline = greedy_search
+random_baseline = random_search
