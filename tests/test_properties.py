@@ -14,6 +14,7 @@ from collections.abc import Iterator
 import pytest
 
 from rco.config import RunConfig
+from rco.errors import CheckpointError
 from rco.models import (
     CONCLUSIVE_FAILURES,
     Candidate,
@@ -281,7 +282,26 @@ def test_deadline_stop_does_not_mark_the_run_resumable():
     )
 
     assert result.exhausted is False
+    assert result.stop_reason == "deadline"
     assert progress.phase, "the checkpoint still records where the deadline stopped the run"
+
+
+def test_replay_mismatch_and_newer_schema_fail_closed():
+    snapshot = snapshot_of(["1", "2"])
+    progress = SearchProgress(
+        journal=[{"order": ["2"], "status": "committed", "outcome": "passed"}]
+    )
+    with pytest.raises(CheckpointError):
+        adaptive_search(
+            snapshot.canonical_ids,
+            snapshot=snapshot,
+            config=RunConfig.model_validate({"optimization": {"max_evaluations": 4}}),
+            evaluate=Oracle(feasible=set()),
+            relations=Relations(),
+            progress=progress,
+        )
+    with pytest.raises(CheckpointError):
+        SearchProgress.from_dict({"schema_version": 99})
 
 
 def test_must_include_missing_is_infeasible():

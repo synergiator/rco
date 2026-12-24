@@ -12,9 +12,13 @@ pin the behaviour that closes it, in order of strength:
 
 from __future__ import annotations
 
+import shutil
+
 import pytest
 
+from rco import runner
 from rco.config import RunConfig
+from rco.errors import RunError
 from rco.models import Status
 from rco.runner import run_optimize
 from rco.store import Store, run_key
@@ -261,8 +265,8 @@ def test_exact_mode_writes_no_checkpoint(repo_factory, tmp_path):
         assert store.load_checkpoint(key) is None
 
 
-def test_wall_clock_stop_leaves_no_checkpoint(repo_factory, tmp_path):
-    """Only budget exhaustion is resumable; a deadline stop is not (documented limit)."""
+def test_wall_clock_stop_keeps_checkpoint_with_stop_reason(repo_factory, tmp_path):
+    """A deadline stop is resumable and names its stop reason explicitly."""
     repo = repo_factory(fixtures.build_interactions_demo)
     out = tmp_path / "out"
 
@@ -287,6 +291,54 @@ def test_wall_clock_stop_leaves_no_checkpoint(repo_factory, tmp_path):
     )
 
     assert result.exhausted is False
+    assert result.stop_reason == "deadline"
     key = run_key(report["snapshot"]["digest"], timed.resume_digest())
     with Store(out / "state.sqlite3") as store:
-        assert store.load_checkpoint(key) is None
+        progress = store.load_checkpoint(key)
+    assert progress is not None and progress["stop_reason"] == "deadline"
+
+
+def test_crash_persists_journal_and_resume_retries_pending(repo_factory, tmp_path, monkeypatch):
+    """A crash leaves committed entries durable; the pending one is retried, not replayed."""
+    repo = repo_factory(fixtures.build_interactions_demo)
+    out = tmp_path / "out"
+    original = runner.CandidateEvaluator.__call__
+    calls = []
+
+    def crash(self, order):
+        calls.append(order)
+        if len(calls) == 5:
+            raise OSError("simulated crash")
+        return original(self, order)
+
+    monkeypatch.setattr(runner.CandidateEvaluator, "__call__", crash)
+    with pytest.raises(OSError, match="simulated crash"):
+        optimize(repo.path, out, 12)
+    monkeypatch.setattr(runner.CandidateEvaluator, "__call__", original)
+
+    with Store(out / "state.sqlite3") as store:
+        crashed = store.find_checkpoint(config(12).resume_digest())
+    assert crashed["stop_reason"] == "interrupted"
+    assert crashed["frontier"]["pending"] is True
+    assert [e["status"] for e in crashed["journal"]] == ["committed"] * 4 + ["pending"]
+
+    report, _ = optimize(repo.path, out, 12, resume=True)
+    assert report["resume"]["resumed"] is True
+    assert report["resume"]["replayed"] == 4
+
+
+def test_resume_rejects_env_mismatch_and_missing_snapshot(repo_factory, tmp_path):
+    repo = repo_factory(fixtures.build_interactions_demo)
+    out = tmp_path / "out"
+    first, _ = optimize(repo.path, out, 4)
+    digest = first["snapshot"]["digest"]
+    key = run_key(digest, config(4).resume_digest())
+    with Store(out / "state.sqlite3") as store:
+        payload = store.load_checkpoint(key)
+        payload["environment_digest"] = "other"
+        store.save_checkpoint(key, digest, config(4).resume_digest(), "p", payload)
+    with pytest.raises(RunError, match="environment identity changed"):
+        optimize(repo.path, out, 8, resume=True)
+    shutil.rmtree(repo.path)
+    with pytest.raises(RunError, match="pinned snapshot"):
+        optimize(repo.path, out, 8, resume=True)
