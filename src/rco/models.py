@@ -215,6 +215,8 @@ class StepResult:
     timed_out: bool = False
     #: The command could not be started at all (an OSError, or a transport failure).
     start_failed: bool = False
+    #: Non-fatal operational warnings (for example cleanup failures); never changes the outcome.
+    warnings: tuple[str, ...] = ()
 
     @property
     def signalled(self) -> bool:
@@ -231,6 +233,7 @@ class StepResult:
             "log_tail": self.log_tail,
             "timed_out": self.timed_out,
             "start_failed": self.start_failed,
+            "warnings": list(self.warnings),
         }
 
 
