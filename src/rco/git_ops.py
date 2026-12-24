@@ -7,11 +7,14 @@ source repository is never modified and no upstream ref is ever written.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -29,8 +32,55 @@ FIXED_IDENT = {
 }
 
 
+#: Bounded timeout and termination grace for every Git plumbing subprocess.
+GIT_TIMEOUT_SECONDS = 120
+GIT_STOP_GRACE_SECONDS = 1
+
+
 class GitError(RuntimeError):
     """A Git command failed in a way that is not a candidate conflict."""
+
+
+class GitInterrupted(GitError):
+    """A Git subprocess timed out, was signalled or was cancelled."""
+
+
+def _git_group_signal(process: subprocess.Popen[str], signal_number: int) -> None:
+    """Signal the Git process group, or the direct child where groups are unavailable."""
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal_number)
+        elif signal_number == signal.SIGKILL:
+            process.kill()
+        else:
+            process.terminate()
+    except OSError:
+        pass
+
+
+def _git_group_exists(process: subprocess.Popen[str]) -> bool:
+    if os.name != "posix":
+        return process.poll() is None
+    try:
+        os.killpg(process.pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_git_process(process: subprocess.Popen[str]) -> None:
+    """SIGTERM the Git process group, wait a bounded grace period, then SIGKILL and reap."""
+    _git_group_signal(process, signal.SIGTERM)
+    deadline = time.monotonic() + GIT_STOP_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        if process.poll() is not None and not _git_group_exists(process):
+            break
+        time.sleep(0.05)
+    _git_group_signal(process, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=GIT_STOP_GRACE_SECONDS)
 
 
 #: Git configuration overrides applied to every plumbing invocation. Hooks and fsmonitor are
@@ -86,19 +136,36 @@ def run_git(
     check: bool = True,
     env: dict[str, str] | None = None,
     input_text: str | None = None,
+    timeout: float | None = GIT_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     full_env = _git_env()
     if env:
         full_env.update(env)
-    completed = subprocess.run(
-        ["git", *SAFE_GIT_CONFIG, *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        env=full_env,
-        input=input_text,
-        check=False,
-    )
+    argv = ["git", *SAFE_GIT_CONFIG, *args]
+    try:
+        process = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=full_env,
+            start_new_session=os.name == "posix",
+        )
+    except OSError as exc:
+        raise GitError(f"git {' '.join(args)} could not start: {exc}") from exc
+    try:
+        stdout, stderr = process.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_git_process(process)
+        raise GitInterrupted(
+            f"git {' '.join(args)} timed out after {timeout}s"
+        ) from exc
+    except BaseException:
+        _terminate_git_process(process)
+        raise
+    completed = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
     if check and completed.returncode != 0:
         raise GitError(
             f"git {' '.join(args)} failed ({completed.returncode}): "
@@ -409,6 +476,7 @@ class IntegrationStatus(StrEnum):
     OK = "OK"
     CONFLICT = "CONFLICT"
     ERROR = "ERROR"
+    INTERRUPTED = "INTERRUPTED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -470,19 +538,57 @@ def integrate(
     states: list[IntegrationState] = []
     last_conflicts: list[str] = []
 
-    for index, (pr_id, head_sha) in enumerate(order, start=1):
-        merge = run_git(
-            [
-                "merge",
-                "--no-ff",
-                "-m",
-                f"rco: integrate {pr_id} ({head_sha[:12]})",
-                head_sha,
-            ],
-            worktree,
-            check=False,
-            env={"GIT_MERGE_AUTOEDIT": "no"},
+    def interrupted_result(
+        index: int, pr_id: str, head_sha: str, message: str, returncode: int | None
+    ) -> IntegrationResult:
+        with contextlib.suppress(GitError, subprocess.TimeoutExpired):
+            run_git(["merge", "--abort"], worktree, check=False)
+        states.append(IntegrationState(
+            step=index, pr_id=pr_id, head_sha=head_sha, ok=False,
+            message=message[:2000], returncode=returncode,
+        ))
+        try:
+            final_head = head_of(worktree)
+            tree = run_git(["rev-parse", f"{final_head}^{{tree}}"], worktree, check=False)
+            tree_sha = tree.stdout.strip() if tree.returncode == 0 else None
+        except GitError:
+            final_head, tree_sha = head_sha, None
+        return IntegrationResult(
+            states=tuple(states),
+            worktree=worktree,
+            head_sha=final_head,
+            tree_sha=tree_sha,
+            conflict_files=tuple(last_conflicts),
+            detail=message,
+            status=IntegrationStatus.INTERRUPTED,
+            returncode=returncode,
         )
+
+    for index, (pr_id, head_sha) in enumerate(order, start=1):
+        try:
+            merge = run_git(
+                [
+                    "merge",
+                    "--no-ff",
+                    "-m",
+                    f"rco: integrate {pr_id} ({head_sha[:12]})",
+                    head_sha,
+                ],
+                worktree,
+                check=False,
+                env={"GIT_MERGE_AUTOEDIT": "no"},
+            )
+        except (GitInterrupted, subprocess.TimeoutExpired, TimeoutError) as exc:
+            return interrupted_result(
+                index, pr_id, head_sha,
+                f"merge integrating {pr_id} was interrupted: {exc}", None,
+            )
+        if merge.returncode < 0:
+            return interrupted_result(
+                index, pr_id, head_sha,
+                f"git merge integrating {pr_id} was interrupted by signal {-merge.returncode}",
+                merge.returncode,
+            )
         commit = run_git(["rev-parse", "HEAD"], worktree, check=False)
         if merge.returncode == 0:
             # Record the intermediate tree too: a prefix failure is reported against *that* tree,
@@ -505,9 +611,16 @@ def integrate(
         # Positive evidence of a conflict is an unmerged index entry. A non-zero merge without
         # one (missing object, permission error, full disk, rejected hook) proves nothing about
         # the candidate's trees, so it is an integration error rather than a conflict.
-        conflict_output = run_git(
-            ["diff", "--name-only", "--diff-filter=U"], worktree, check=False
-        )  # exit != 0 means the probe could not run: not evidence of anything
+        try:
+            conflict_output = run_git(
+                ["diff", "--name-only", "--diff-filter=U"], worktree, check=False
+            )  # exit != 0 means the probe could not run: not evidence of anything
+        except (GitInterrupted, subprocess.TimeoutExpired, TimeoutError) as exc:
+            return interrupted_result(
+                index, pr_id, head_sha,
+                f"conflict probe after merging {pr_id} was interrupted: {exc}",
+                merge.returncode,
+            )
         conflicts = tuple(
             line for line in conflict_output.stdout.splitlines() if line.strip()
         )

@@ -79,13 +79,19 @@ def _evaluate_attempt(
     final state. Under ``final`` only the final state is verified. The outcome classification is
     shared by search and final verification because both call this function.
     """
-    integration = git_ops.integrate(repo, worktree, snapshot.base_sha, order_pairs)
+    try:
+        integration = git_ops.integrate(repo, worktree, snapshot.base_sha, order_pairs)
+    except (git_ops.GitInterrupted, TimeoutError, subprocess.TimeoutExpired) as exc:
+        return Evaluation(
+            candidate=Candidate(candidate), outcome=Outcome.INFRASTRUCTURE_FAILURE,
+            duration_ms=0, attempt=attempt, detail=f"integration was interrupted: {exc}",
+        )
     if stats is not None:
         stats.git_merges += len(integration.states)
     merge_states = tuple(state.to_dict() for state in integration.states)
     if not integration.ok:
         # Only positive conflict evidence makes this MERGE_CONFLICT, which is one of the
-        # outcomes allowed to inform a proof. An integration error is inconclusive.
+        # outcomes allowed to inform a proof. An error or interruption is inconclusive.
         outcome = (
             Outcome.MERGE_CONFLICT
             if integration.status is git_ops.IntegrationStatus.CONFLICT
@@ -130,6 +136,13 @@ def _evaluate_attempt(
             git_ops.create_worktree(repo, str(state.commit), prefix_worktree)
             try:
                 gate = verifier.verify(prefix_worktree)
+            except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                return Evaluation(
+                    candidate=Candidate(candidate), outcome=Outcome.INFRASTRUCTURE_FAILURE,
+                    duration_ms=0, attempt=attempt, merge_states=merge_states,
+                    detail=f"verification was interrupted at prefix {tuple(prefix_ids)}: {exc}",
+                    failed_prefix=tuple(prefix_ids), failed_prefix_step=state.step,
+                )
             finally:
                 git_ops.remove_worktree(repo, prefix_worktree)
             if stats is not None:
@@ -155,7 +168,15 @@ def _evaluate_attempt(
                     failed_prefix_step=state.step,
                 )
 
-    gate = verifier.verify(worktree)
+    try:
+        gate = verifier.verify(worktree)
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        return Evaluation(
+            candidate=Candidate(candidate), outcome=Outcome.INFRASTRUCTURE_FAILURE,
+            duration_ms=0, attempt=attempt, merge_states=merge_states,
+            tree_sha=integration.tree_sha, result_sha=integration.head_sha,
+            detail=f"verification was interrupted: {exc}",
+        )
     if stats is not None:
         stats.test_executions += len(gate.steps)
     return Evaluation(

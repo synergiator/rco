@@ -138,6 +138,23 @@ def test_container_command_allows_network_when_declared(tmp_path):
     assert "--network" not in argv
 
 
+def test_captured_gate_output_is_bounded_with_a_truncation_marker(tmp_path):
+    command = (
+        "python3 -c \"import sys; sys.stdout.write('A' * 200000); "
+        "sys.stderr.write('B' * 200000)\""
+    )
+    result = Verifier(
+        RunConfig.model_validate(
+            {"verification": {"backend": "local", "test": [command]}}
+        )
+    ).verify(tmp_path)
+    assert result.outcome is Outcome.PASS
+    log = result.steps[0].log_tail
+    assert "truncated" in log.lower()
+    assert "bytes" in log.lower()
+    assert len(log) < 20_000, "captured output must stay bounded"
+
+
 def test_missing_candidate_refs_is_an_error(tmp_path):
     repo = fixtures._init(tmp_path / "empty")
     (repo.path / "README.md").write_text("base\n", encoding="utf-8")
