@@ -1,0 +1,122 @@
+{
+  "fixtures": [
+    {
+      "case": "all-compatible",
+      "checksum": "sha256:1b50c91f246edc4be64b2ad3a85b68aec2f3884bb12eb962242bf73536f36de7",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "one-blocks-many",
+      "checksum": "sha256:1654f1ef3b6f6f54a2313b1f3047d37e9aed4fb5fe5603ea554f070796dab86d",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "pairwise-textual",
+      "checksum": "sha256:a7ad9dfb8159a34ab7fd2aa218e65234506cd814134ccd3d5b2e9bb46159a333",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "pairwise-semantic",
+      "checksum": "sha256:ade71d21f5f1decb70cb24afd854ed8de2188161fc507dc0c7179c04c888db28",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "three-way-semantic",
+      "checksum": "sha256:b3bdafad14a125485abf0bd17e54f36f2898e7c29f9057f9a255d7fc7b663e68",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "dependencies",
+      "checksum": "sha256:f6c1a3e671cdaf369dcca4f463adf283461b0685f5c473dfe0c84d854b313eee",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "dependency-cycle",
+      "checksum": "sha256:19a7f5a600b9d0da4a48f54e2e3cf94682af1e2e35e7aedffc926de698d075fe",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "duplicate",
+      "checksum": "sha256:cbad8f368c1f270a65398d2bb1db68c968113825a0ab650527cb93d879799289",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "nonmonotone-repair",
+      "checksum": "sha256:adc303edf4028de927bf88ffbe3d999acff7736bb14ab6db8ea7d3deada09a36",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "joint-pass",
+      "checksum": "sha256:221ce6676478aa25c87b2fcb23731ceca72625c25628b024edce91994f7a0ffb",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "order-sensitive",
+      "checksum": "sha256:6f5706c85b9f11baa70e745f58dc702bf4d9b75501298a31d3d3f1a6e5d58498",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "prefix-failure",
+      "checksum": "sha256:f1e02fc506b2ffc2a3bba2c49cbb322153e8ff2cecc3b6403e55999bcf80193b",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "flaky",
+      "checksum": "sha256:0f43cb271a1fe18bf843d030ca8283dc1dc9bd8217b06145e17f731b9a51e06c",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "infrastructure",
+      "checksum": "sha256:5d1bfd7eb1d7ba045f3e020946dfeb2fe61c5e0949bb7a05a75f330c819eeef3",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "failing-base",
+      "checksum": "sha256:5085a574cd34c1ab29b5020f87e2e6140e3f95338ee65d419ec74bb9c8464654",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "tied-optima",
+      "checksum": "sha256:1aa794954e2279880d105cf1222b6ad1adb0f4e2725f643519aca507c18563a1",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "timeout",
+      "checksum": "sha256:78982b0635d02d174e229296936d061b2f6612fea6b181a6212f33b05bb0a15f",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "stale-cache",
+      "checksum": "sha256:5eb4166d8194766f3dc606ca286578debc4106277eea66c3b9d11b40b7b6e46e",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    },
+    {
+      "case": "resume",
+      "checksum": "sha256:4d727ba40eef690a02d422a14527f4261acc67c7f3056ab63487a8bc24524e98",
+      "license": "MIT",
+      "revision": "rco-synthetic-fixtures-v1"
+    }
+  ],
+  "license": "MIT",
+  "revision": "rco-synthetic-fixtures-v1",
+  "schema_version": 1,
+  "source": "generated in-repo; offline synthetic fixtures"
+}

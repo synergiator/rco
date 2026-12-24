@@ -1,0 +1,42 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from rco.benchmarks.api import ROOT, run_manifest
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="rco-benchmark")
+    parser.add_argument("--manifest", default=None, help="manifest path")
+    parser.add_argument("--output-dir", default="benchmark-results/smoke")
+    parser.add_argument("--full", action="store_true", help="opt in to the full suite manifest")
+    parser.add_argument("--json", action="store_true", help="emit the complete report JSON")
+    args = parser.parse_args(argv)
+    if args.manifest:
+        manifest_path = Path(args.manifest)
+    else:
+        name = "full_manifest.json" if args.full else "smoke_manifest.json"
+        manifest_path = ROOT / "benchmarks" / name
+    if not manifest_path.is_file():
+        print(f"rco benchmark: manifest not found: {manifest_path}", file=sys.stderr)
+        return 2
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        report = run_manifest(manifest, output_dir=Path(args.output_dir))
+    except (OSError, ValueError) as exc:
+        print(f"rco benchmark: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"benchmark {report['suite']}: rows={len(report['rows'])} "
+              f"cache={report['cache_mode']} hits={report['cache_hits']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
