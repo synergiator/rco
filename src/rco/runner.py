@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import fcntl
 import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from rco import git_ops
 from rco.config import RunConfig, VerificationPolicy
-from rco.errors import RunError
+from rco.errors import CheckpointError, RunError
 from rco.models import (
     Candidate,
     Evaluation,
@@ -504,6 +506,7 @@ def build_report(
             "interaction_graph": result.interaction_graph,
             "budget_exhausted": result.exhausted,
             "deadline_reached": bool(getattr(result, "deadline_reached", False)),
+            "stop_reason": getattr(result, "stop_reason", ""),
             "evaluation_budget": config.optimization.max_evaluations,
             "evaluations_spent": result.evaluations,
             "bound": _bound_block(result, relations),
@@ -881,7 +884,32 @@ def _snapshot_through_provider(
     return snapshot
 
 
-def run_optimize(
+@contextmanager
+def _output_lock(output_dir: Path) -> Iterator[None]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(output_dir / "run.lock", "a+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RunError(
+                f"another rco run is already using output directory {output_dir}; refusing "
+                "to share state or worktrees") from exc
+        yield
+
+
+def _snapshot_objects_available(snapshot: Snapshot) -> bool:
+    repo = Path(snapshot.repo_path)
+    return repo.is_dir() and all(
+        git_ops.run_git(["cat-file", "-e", f"{sha}^{{commit}}"], repo, check=False).returncode == 0
+        for sha in [snapshot.base_sha, *(pr.sha for pr in snapshot.prs)])
+
+
+def run_optimize(*, output_dir: Path, **kwargs: Any) -> tuple[dict[str, Any], SearchResult]:
+    with _output_lock(Path(output_dir)):
+        return _run_optimize_impl(output_dir=Path(output_dir), **kwargs)
+
+
+def _run_optimize_impl(
     *,
     repo_path: str,
     base_ref: str | None,
@@ -894,6 +922,7 @@ def run_optimize(
     no_cache: bool = False,
     fresh_only: bool = False,
     resume: bool = False,
+    new_run: bool = False,
 ) -> tuple[dict[str, Any], SearchResult]:
     """Execute one optimization run end to end.
 
@@ -922,7 +951,24 @@ def run_optimize(
     started = time.monotonic()
 
     provider_notes: list[str] = []
-    snapshot = _snapshot_through_provider(repo_path, base_ref, config, notes=provider_notes)
+    state_path = output_dir / "state.sqlite3"
+    pinned_snapshot: Snapshot | None = None
+    if resume and not new_run and not no_cache and state_path.exists():
+        with Store(state_path) as probe:
+            pinned = probe.find_checkpoint(config.resume_digest())
+            if pinned is not None:
+                digest = str(pinned["snapshot_digest"])
+                stored = probe.load_snapshot(digest)
+                if stored is None or not _snapshot_objects_available(stored):
+                    raise RunError(
+                        f"cannot resume: pinned snapshot {digest[:16]} or its Git objects are "
+                        "unavailable; restore them or start an explicit new run (--new-run).")
+                pinned_snapshot = stored
+    if pinned_snapshot is not None:
+        snapshot = pinned_snapshot
+        provider_notes.append(f"resumed against pinned snapshot {snapshot.snapshot_digest()[:16]}")
+    else:
+        snapshot = _snapshot_through_provider(repo_path, base_ref, config, notes=provider_notes)
     repo = Path(snapshot.repo_path)
     if not snapshot.prs:
         raise RunError(
@@ -931,16 +977,17 @@ def run_optimize(
         )
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    work_root = output_dir / "worktrees"
+    run_id = run_key(snapshot.snapshot_digest(), config.resume_digest())
+    work_root = output_dir / "worktrees" / run_id[:16]
     if work_root.exists():
         shutil.rmtree(work_root, ignore_errors=True)
     work_root.mkdir(parents=True, exist_ok=True)
 
-    store = Store(output_dir / "state.sqlite3")
+    store = Store(state_path)
     if no_cache:
         store.close()
-        (output_dir / "state.sqlite3").unlink(missing_ok=True)
-        store = Store(output_dir / "state.sqlite3")
+        state_path.unlink(missing_ok=True)
+        store = Store(state_path)
     store.save_snapshot(snapshot)
 
     verifier = Verifier(config, work_root)
@@ -1007,27 +1054,58 @@ def run_optimize(
 
     # Resume: a checkpoint recorded for the same snapshot and configuration continues the
     # search. It is keyed on both digests, so a changed policy never resumes another run's work.
-    run_id = run_key(snapshot.snapshot_digest(), config.resume_digest())
     # Progress is tracked on every run, not only on resume: whether this run exhausts its budget
     # is unknown until it does, and a run that stops short must leave something to continue.
-    progress = SearchProgress()
+    progress = SearchProgress(environment_digest=config.environment_digest())
     resumed_from = 0
-    if resume:
+    if resume and not new_run:
         recorded = store.load_checkpoint(run_id)
         if recorded is not None:
             progress = SearchProgress.from_dict(recorded)
+            if progress.environment_digest and (
+                progress.environment_digest != config.environment_digest()
+            ):
+                raise RunError(
+                    "cannot resume: environment identity changed; start an explicit new run "
+                    "with --new-run (or resume=False).")
+            progress.environment_digest = config.environment_digest()
             resumed_from = progress.evaluations_spent
             progress.resumed_from = resumed_from
 
-    result = search(
-        snapshot.canonical_ids,
-        snapshot=snapshot,
-        config=config,
-        evaluate=inner,
-        deadline=deadline,
-        batch=batched.map,
-        progress=progress,
-    )
+    def persist_progress() -> None:
+        store.save_checkpoint(
+            run_id,
+            snapshot.snapshot_digest(),
+            config.resume_digest(),
+            progress.phase or "started",
+            {**progress.to_dict(), "budget": config.optimization.max_evaluations},
+        )
+
+    progress.persist = persist_progress
+
+    try:
+        result = search(
+            snapshot.canonical_ids,
+            snapshot=snapshot,
+            config=config,
+            evaluate=inner,
+            deadline=deadline,
+            batch=batched.map,
+            progress=progress,
+        )
+    except BaseException as exc:
+        if isinstance(exc, CheckpointError):
+            store.close()
+            raise
+        cancelled = isinstance(exc, (KeyboardInterrupt, SystemExit))
+        progress.stop_reason = "cancelled" if cancelled else "interrupted"
+        pending = next(
+            (e for e in reversed(progress.journal) if e.get("status") == "pending"), None)
+        progress.mark_frontier(pending=pending is not None,
+                               next_order=pending.get("order") if pending else None)
+        persist_progress()
+        store.close()
+        raise
 
     # Fresh, cache-independent verification of the ranked shortlist, within its own budget.
     # The search verdict is captured first: a contradiction downgrades the returned result
@@ -1186,22 +1264,14 @@ def run_optimize(
         # Declared limitations of the snapshot (missing token, API unreachable) belong with
         # the search notes so a reader of the report cannot take "open PRs" for granted.
         report["search"]["notes"].extend(provider_notes)
-    resumable = result.exhausted and config.optimization.mode is not SearchMode.EXACT
+    stop_reason = result.stop_reason or ("budget_exhausted" if result.exhausted else "finished")
+    resumable = (result.exhausted or result.deadline_reached) and (
+        config.optimization.mode is not SearchMode.EXACT
+    )
     if resumable:
-        # Only an exhausted adaptive search has somewhere to continue from. The budget stored is
-        # the size of the whole search, so a later resume does not have to guess how much to add.
-        # Exact mode honours its budget but takes no progress object, so it has no checkpoint to
-        # continue from (documented limit in docs/15-checkpointed-resume.md).
-        store.save_checkpoint(
-            run_id,
-            snapshot.snapshot_digest(),
-            config.resume_digest(),
-            progress.phase,
-            {
-                **progress.to_dict(),
-                "budget": config.optimization.max_evaluations,
-            },
-        )
+        progress.stop_reason = stop_reason
+        progress.mark_frontier(pending=False)
+        persist_progress()
     else:
         # A finished search, or an exact sweep that stopped on budget it cannot resume, has
         # nothing left to continue; a stale checkpoint must not linger.
@@ -1214,9 +1284,10 @@ def run_optimize(
             "budget": config.optimization.max_evaluations,
             "replayed": result.replayed,
             "executed": result.evaluations - result.replayed,
+            "stop_reason": stop_reason,
         }
     store.save_run(
-        run_key(snapshot.snapshot_digest(), config.resume_digest()),
+        run_id,
         snapshot.snapshot_digest(),
         config.config_digest(),
         str(result.status),

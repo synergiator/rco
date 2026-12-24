@@ -324,6 +324,20 @@ class Store:
         payload["phase"] = row["phase"]
         return payload
 
+    def find_checkpoint(self, config_digest: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT run_id, snapshot_digest, phase, payload FROM search_progress "
+                "WHERE config_digest = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                (config_digest,)).fetchone()
+        if not row:
+            return None
+        payload = json.loads(row["payload"])
+        payload["phase"] = row["phase"]
+        payload["snapshot_digest"] = row["snapshot_digest"]
+        payload["run_id"] = row["run_id"]
+        return payload
+
     def clear_checkpoint(self, run_id: str) -> None:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM search_progress WHERE run_id = ?", (run_id,))

@@ -24,7 +24,12 @@ evaluations:
 | `payload` | the observation list plus bounds and counters |
 
 The unit is the **observation**: one evaluated ordered candidate, its outcome, and whether it came
-from the evidence cache. `SearchProgress` in `src/rco/optimization.py` holds them.
+from the evidence cache. `SearchProgress` in `src/rco/optimization.py` holds them. The payload is
+versioned (`schema_version`, currently 2) and records `environment_digest`, `journal`,
+`replay_cursor`, deterministic `frontier` and `stop_reason`. The journal is appended at each
+evaluation boundary: an entry is `pending` after budget reservation and `committed` once its
+outcome and evidence reference are known. Pending entries are never replayed; resume retries them,
+so in-flight work is at-least-once and a crash restarts from the last committed prefix.
 
 Recording *proposals* would not work. A proposal is derived from observations, and the whole-set
 probe, delta debugging and each greedy step consume budget of their own, so the proposal sequence
@@ -45,9 +50,9 @@ is a step it already took; counting only fresh work would let a resumed run over
 exactly the number of replayed steps. Execution cost is reported separately (`replayed` and
 `executed`), so a long resume is not presented as expensive when it only re-read its own record.
 
-If a recorded observation does not match the candidate being evaluated, replay stops and the
-remaining budget is spent as new work. That can only happen if the checkpoint belongs to a
-different question, which the identity rule is designed to prevent.
+If a recorded observation does not match the candidate being evaluated, replay fails closed
+(`CheckpointError`): an explicit new run (`--new-run` or `resume=False`) is required. That can only
+happen if the checkpoint belongs to a different question, which the identity rule prevents.
 
 ## Identity excludes the budget
 
@@ -65,8 +70,12 @@ questions about a different candidate set (ADR-013).
 
 - Every run tracks progress, not only a run started with `resume`. Whether a run exhausts its budget
   is unknown until it does, and a run that stops short must leave something to continue.
-- A run that exhausts its budget writes the checkpoint.
+- The journal is written as evaluations commit; deadline and cancellation stops keep the
+  checkpoint with `stop_reason` (`deadline`, `cancelled`, `interrupted`).
 - A run that finishes (`OPTIMAL`, `FEASIBLE`, `INFEASIBLE`) clears it: there is nothing to continue.
+- `resume` reuses the pinned snapshot stored with the checkpoint rather than resnapshotting a moved
+  queue; missing snapshot objects fail actionably and `--new-run` starts fresh.
+- Each output directory is locked by `run.lock`; worktrees use `worktrees/<run_id[:16]>`.
 - `resume` without a checkpoint behaves like `optimize` with that budget and reports
   `resumed: false`.
 
@@ -100,7 +109,8 @@ real Git fixtures:
 - a changed ordering does not resume another run's progress;
 - resuming after a finished run reports `resumed: false` and replays nothing;
 - the report separates `replayed` from `executed` and they add up to the total;
-- exact mode writes no checkpoint, and a wall-clock stop leaves none either.
+- exact mode writes no checkpoint; a wall-clock stop keeps one with `stop_reason == "deadline"`;
+- a crash resumes committed entries and retries pending ones; newer schema/mismatch fail closed.
 
 ## Scope
 
@@ -116,13 +126,7 @@ to scope: the optimizer's proposal state, not mid-batch evaluation state.
 - **Mid-batch evaluation state.** Exact mode evaluates a whole cardinality level as one batch. Even
   if it did checkpoint, interrupting inside a batch would repeat that batch. Adaptive mode evaluates
   one candidate at a time, so this does not affect it.
-- **A wall-clock stop is not resumable.** `exhausted` is set only when the evaluation budget runs
-  out, so a run stopped by `wall_clock_seconds` clears its checkpoint like a finished run. The
-  search stopped without knowing how much was left, and resuming it would silently change the
-  question from "how far does 30 s get" to "how far does this budget get".
-- **Process death mid-run.** The checkpoint is written when a run returns. A run killed by a signal
-  or the OOM killer writes nothing, and a later `resume` starts that search over. Periodic mid-run
-  writes are not implemented; the operator-facing use case is extending an evaluation budget, which
-  returns normally.
+- **Interrupted work is at-least-once.** A pending evaluation is retried on resume; its prior
+  partial execution is assumed possible rather than proven absent.
 - **Beam and local-search variants.** Still open in M2, and they will need to checkpoint through the
   same interface rather than inventing a second one.

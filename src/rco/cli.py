@@ -81,17 +81,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     resume_parser = sub.add_parser(
         "resume",
-        help="continue a budget-exhausted run from its checkpoint instead of restarting",
+        help="continue a checkpointed run from where it stopped instead of restarting",
         description=(
-            "Continue a search that stopped for lack of budget. Evaluations already recorded "
-            "are replayed from the checkpoint. --max-evaluations is the size of the whole "
-            "search, so resuming a run that used 12 with --max-evaluations 24 spends 12 more."
+            "Continue a search from its durable journal against the pinned snapshot; committed "
+            "evaluations replay and in-flight ones retry (at-least-once). Replay mismatches fail "
+            "closed (--new-run starts fresh). --max-evaluations is the whole search size."
         ),
     )
     _add_repo_args(resume_parser)
     resume_parser.add_argument("--mode", choices=["exact", "budgeted"], default=None)
     resume_parser.add_argument("--workers", type=int, default=None)
     resume_parser.add_argument("--max-evaluations", type=int, default=None)
+    resume_parser.add_argument("--new-run", action="store_true",
+                               help="start an isolated new run instead of resuming a checkpoint")
 
     report_parser = sub.add_parser("report", help="render a persisted report")
     report_parser.add_argument(
@@ -189,6 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_evaluations_override=getattr(args, "max_evaluations", None),
                 no_cache=getattr(args, "no_cache", False),
                 resume=args.command == "resume",
+                new_run=getattr(args, "new_run", False),
             )
             if args.json:
                 print(json.dumps(report, indent=2, sort_keys=True, default=str))

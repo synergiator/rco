@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rco.config import BoundSource, OrderingPolicy, RunConfig, SearchMode, SolverConfig
+from rco.errors import CheckpointError
 from rco.models import (
     Candidate,
     Evaluation,
@@ -138,6 +139,9 @@ class BudgetLedger:
 # --------------------------------------------------------------------------------------
 
 
+CHECKPOINT_SCHEMA_VERSION = 2
+
+
 @dataclass(slots=True)
 class SearchProgress:
     """Where a budget-limited search stopped, sufficient to continue it exactly.
@@ -165,14 +169,27 @@ class SearchProgress:
     #: How many evaluations this run inherited from an earlier checkpoint. Informational: replay
     #: is bounded by the observation list, so a value here cannot cause work to be re-done.
     resumed_from: int = 0
+    schema_version: int = CHECKPOINT_SCHEMA_VERSION
+    environment_digest: str = ""
+    journal: list[dict[str, Any]] = field(default_factory=list)
+    replay_cursor: int = 0
+    frontier: dict[str, Any] = field(default_factory=dict)
+    stop_reason: str = ""
+    persist: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema_version": self.schema_version,
+            "environment_digest": self.environment_digest,
             "phase": self.phase,
             "observations": [
                 {"order": list(order), "outcome": outcome, "from_cache": from_cache}
                 for order, outcome, from_cache in self.observations
             ],
+            "journal": [dict(entry) for entry in self.journal],
+            "replay_cursor": self.replay_cursor,
+            "frontier": dict(self.frontier),
+            "stop_reason": self.stop_reason,
             "evaluations_spent": self.evaluations_spent,
             "lower_bound": self.lower_bound,
             "upper_bound": self.upper_bound,
@@ -181,6 +198,11 @@ class SearchProgress:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> SearchProgress:
+        version = int(payload.get("schema_version", 1))
+        if version > CHECKPOINT_SCHEMA_VERSION:
+            raise CheckpointError(
+                f"checkpoint schema version {version} is newer than supported "
+                f"{CHECKPOINT_SCHEMA_VERSION}; start a new isolated run (--new-run).")
         return cls(
             phase=payload.get("phase", ""),
             observations=[
@@ -191,7 +213,17 @@ class SearchProgress:
             lower_bound=payload.get("lower_bound", 0),
             upper_bound=payload.get("upper_bound", 0),
             resumed_from=payload.get("resumed_from", 0),
+            schema_version=version,
+            environment_digest=payload.get("environment_digest", ""),
+            journal=[dict(entry) for entry in payload.get("journal", ())],
+            replay_cursor=int(payload.get("replay_cursor", 0)),
+            frontier=dict(payload.get("frontier", {})),
+            stop_reason=payload.get("stop_reason", ""),
         )
+
+    def mark_frontier(self, *, pending: bool, next_order: list[str] | None = None) -> None:
+        self.frontier = {"phase": self.phase, "replay_cursor": self.replay_cursor,
+                         "pending": pending, "next_order": next_order}
 
 
 # --------------------------------------------------------------------------------------
@@ -495,6 +527,8 @@ class SearchResult:
     exhausted: bool = False
     #: True when the search stopped scheduling because its deadline fired.
     deadline_reached: bool = False
+    #: Explicit stop reason: budget_exhausted, deadline, cancelled, interrupted or finished.
+    stop_reason: str = ""
     reason: str = ""
     notes: list[str] = field(default_factory=list)
     proofs: list[dict[str, Any]] = field(default_factory=list)
@@ -1168,6 +1202,7 @@ def adaptive_search(
     if missing:
         result.status = Status.INFEASIBLE
         result.upper_bound = 0
+        result.stop_reason = "finished"
         result.reason = f"must-include PRs are not eligible: {missing}"
         return result
 
@@ -1175,6 +1210,21 @@ def adaptive_search(
     # through the same evaluate() wrapper as a fresh evaluation, so the search's own state --
     # observations, evaluated sets, counters -- is reconstructed rather than special-cased.
     previous = list(progress.observations) if progress is not None else []
+    if progress is not None:
+        progress.journal = [e for e in progress.journal if e.get("status") == "committed"]
+        if progress.journal:
+            previous = [
+                (tuple(e["order"]), str(e.get("outcome", "")), bool(e.get("from_cache")))
+                for e in progress.journal
+            ]
+        elif previous:
+            progress.journal = [
+                {"seq": i, "order": list(o), "status": "committed", "outcome": v,
+                 "from_cache": c, "phase": progress.phase, "budget_reservation": i + 1}
+                for i, (o, v, c) in enumerate(previous)
+            ]
+        progress.replay_cursor = 0
+        progress.stop_reason = ""
 
     # One ledger for the whole search: every path below (subset, greedy, delta-debug, solver
     # proposal, random, repair) reserves through it before submitting, so the budget bounds all
@@ -1190,7 +1240,19 @@ def adaptive_search(
     inner_evaluate = evaluate
     evaluated_sets: set[frozenset[str]] = set()
     replay_index = 0
-    calls: list[tuple[tuple[str, ...], Outcome, bool]] = []
+
+    def sync_observations() -> None:
+        if progress is None:
+            return
+        progress.observations = [
+            (tuple(e["order"]), str(e.get("outcome", "")), bool(e.get("from_cache")))
+            for e in progress.journal if e.get("status") == "committed"
+        ]
+        progress.evaluations_spent = len(progress.observations)
+
+    def persist() -> None:
+        if progress is not None and progress.persist is not None:
+            progress.persist()
 
     def replay(order: tuple[str, ...]) -> Evaluation | None:
         """Answer from the checkpoint when this candidate was already evaluated, else None."""
@@ -1199,11 +1261,17 @@ def adaptive_search(
             return None
         recorded_order, recorded_outcome, recorded_cache = previous[replay_index]
         if tuple(recorded_order) != tuple(order):
-            # Divergence means the checkpoint belongs to a different configuration, or the
-            # search stopped being deterministic. Continuing would answer a different question,
-            # so replay stops here and the remaining budget is spent as new work.
-            return None
+            raise CheckpointError(
+                "checkpoint replay mismatch: recorded order "
+                f"{list(recorded_order)} does not match requested order {list(order)}; "
+                "refusing to continue as fresh work. Start a new isolated run "
+                "(resume=False or --new-run) after verifying the snapshot and configuration."
+            )
         replay_index += 1
+        if progress is not None:
+            progress.replay_cursor = replay_index
+            progress.mark_frontier(pending=False)
+            persist()
         return Evaluation(
             candidate=Candidate(tuple(order)),
             outcome=Outcome(recorded_outcome),
@@ -1216,18 +1284,39 @@ def adaptive_search(
         # only answer from the checkpoint when possible and mark the answer so the ledger can
         # classify it as a replay rather than a physical execution or a cache hit.
         recorded = replay(order)
+        entry: dict[str, Any] | None = None
         if recorded is not None:
             evaluation = recorded
             ledger.mark_replayed()
         else:
+            if progress is not None:
+                entry = {
+                    "seq": len(progress.journal), "order": list(order), "status": "pending",
+                    "outcome": None, "from_cache": False, "phase": progress.phase,
+                    "budget_reservation": ledger.logical,
+                    "evidence_ref": {"candidate": Candidate(tuple(order)).key()},
+                }
+                progress.journal.append(entry)
+                progress.mark_frontier(pending=True, next_order=list(order))
+                persist()
             evaluation = inner_evaluate(order)
+            if entry is not None:
+                entry.update({
+                    "status": "committed", "outcome": str(evaluation.outcome),
+                    "from_cache": bool(evaluation.from_cache),
+                    "evidence_ref": {"candidate": Candidate(tuple(order)).key(),
+                                     "tree_sha": evaluation.tree_sha,
+                                     "result_sha": evaluation.result_sha},
+                })
+                progress.mark_frontier(pending=False)
+                sync_observations()
+                persist()
         # Identity is enforced at the ``parallel_prefetch`` boundary, which every search path
         # funnels through, so the order recorded here is the order that was asked about.
         if evaluation.passed:
             # Every passing observation is a candidate for final verification, not only the
             # incumbent: if the incumbent is contradicted a smaller verified witness may hold.
             result.note_witness(evaluation)
-        calls.append((tuple(order), evaluation.outcome, evaluation.from_cache))
         evaluated_sets.add(frozenset(order))
         observations.append(
             FailureObservation(
@@ -1247,15 +1336,17 @@ def adaptive_search(
         This is the durable counterpart to the evidence cache, which only stores conclusive
         outcomes (see ``CandidateEvaluator``): a run that exhausts its budget mid-greedy has
         spent evaluations the cache discards, and without this record those would be paid for
-        again on every resume.
+        again on every resume. Entries are also persisted as they commit.
         """
         if progress is None:
             return
         progress.phase = phase
-        progress.observations = list(calls)
-        progress.evaluations_spent = result.evaluations
+        sync_observations()
+        progress.evaluations_spent = max(progress.evaluations_spent, result.evaluations)
         progress.lower_bound = result.lower_bound
         progress.upper_bound = result.upper_bound
+        progress.mark_frontier(pending=False)
+        persist()
 
     # 1. Whole eligible set first: a pass here is optimal under the declared policy.
     checkpoint("whole_set_probe")
@@ -1274,6 +1365,7 @@ def adaptive_search(
             result.adopt(probe)
             result.upper_bound = result.lower_bound
             result.status = Status.OPTIMAL
+            result.stop_reason = "finished"
             result.reason = "the entire eligible set verified"
             return result
         if probe is not None and probe.conclusive_failure and len(whole) > 1:
@@ -1460,6 +1552,12 @@ def adaptive_search(
         result.exhausted = budget > 0 and result.evaluations >= budget
         result.deadline_reached = ledger.deadline_reached()
         result.reason = result.reason or "no verified candidate found within the budget"
+    result.stop_reason = (
+        "deadline" if ledger.deadline_reached() else
+        "budget_exhausted" if result.exhausted else "finished"
+    )
+    if progress is not None:
+        progress.stop_reason = result.stop_reason
     # A completed search records its final state; the caller decides whether an exhausted run
     # keeps it as a resume point or a finished run clears it.
     checkpoint("finished")

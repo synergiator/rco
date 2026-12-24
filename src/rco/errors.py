@@ -23,4 +23,8 @@ class ConfigError(ValueError):
     """Configuration is unusable; the caller must stop rather than substitute a no-op."""
 
 
-__all__ = ["ConfigError", "ProviderError", "RunError"]
+class CheckpointError(RunError):
+    """A checkpoint cannot be replayed safely; the operator must start a new isolated run."""
+
+
+__all__ = ["CheckpointError", "ConfigError", "ProviderError", "RunError"]
