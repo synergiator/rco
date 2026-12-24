@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 ALLOWED_STATUSES = frozenset(
-    {"OPTIMAL", "FEASIBLE", "BUDGET_EXHAUSTED", "INFEASIBLE", "UNKNOWN"}
+    {"OPTIMAL", "FEASIBLE", "BUDGET_EXHAUSTED", "INFEASIBLE", "UNKNOWN", "UNSUPPORTED"}
 )
 CASE_KEYS = ("case_id", "id", "case", "name")
 ORDER_KEYS = ("order", "selected_order", "selected", "selected_ids", "ordered_ids", "order_ids")
@@ -220,14 +220,16 @@ def _score_row(
         oracle = max((len(order) for order in passing), default=0)
     order = _order(_first(row, ORDER_KEYS))
     if order is None:
-        if status != "INFEASIBLE":
+        if status not in {"INFEASIBLE", "UNSUPPORTED"}:
             raise ValueError(f"row {case_id!r} has no valid order")
         order = ()
     if len(set(order)) != len(order):
         raise ValueError(f"row {case_id!r} has duplicate ids in order {order!r}")
     if known_ids is not None and (unknown := [x for x in order if x not in known_ids]):
         raise ValueError(f"row {case_id!r} order contains unknown ids: {unknown!r}")
-    if passing is not None and order not in passing and not (status == "INFEASIBLE" and not order):
+    if passing is not None and order not in passing and not (
+        not order and status in {"INFEASIBLE", "UNSUPPORTED"}
+    ):
         raise ValueError(f"row {case_id!r} has invalid passing order {order!r}")
     if not order and status in {"OPTIMAL", "FEASIBLE"} and (passing is None or () not in passing):
         raise ValueError(f"row {case_id!r} claims {status} without an order")
@@ -248,9 +250,12 @@ def _score_row(
             )
     elif status == "OPTIMAL":
         raise ValueError(f"row {case_id!r} claims OPTIMAL without a known oracle optimum")
+    outcome_present = any(key in row for key in OUTCOME_KEYS)
     outcome = _first(row, OUTCOME_KEYS)
     if outcome is None:
-        verification_outcome = "PASS"
+        verification_outcome = (
+            None if outcome_present or status == "UNSUPPORTED" else "PASS"
+        )
     elif isinstance(outcome, str):
         verification_outcome = outcome
     else:
