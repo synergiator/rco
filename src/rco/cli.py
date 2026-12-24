@@ -139,6 +139,14 @@ def _print_inspection(payload: dict) -> None:
         print("ready      : yes")
 
 
+def _release_candidate_verified(report: dict) -> bool:
+    """Exit 0 only for a fresh PASS on an actual release candidate, never a base verdict."""
+    candidate = report.get("release_candidate") or {}
+    if not candidate.get("verified"):
+        return False
+    return report.get("verification_result") == str(Outcome.PASS)
+
+
 def _run_report(args: argparse.Namespace) -> int:
     path = Path(args.input)
     if not path.is_file():
@@ -197,8 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(report, indent=2, sort_keys=True, default=str))
             else:
                 print(render_markdown(report))
-            rc = report.get("release_candidate") or {}
-            if not rc.get("verified"):
+            if not _release_candidate_verified(report):
                 return 4
             return 0
 

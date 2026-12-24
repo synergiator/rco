@@ -107,6 +107,38 @@ def test_optimize_returns_four_when_nothing_verifies(tmp_path, repo_factory, cap
     assert code == 4
 
 
+def test_optimize_returns_four_when_base_passes_but_no_rc_exists(
+    tmp_path, repo_factory, capsys
+):
+    repo = repo_factory(fixtures.build_all_compatible)
+    config = tmp_path / "rco.yaml"
+    config.write_text(
+        f"version: 1\n"
+        f"verification:\n  test:\n    - '{PYTEST_COMMAND}'\n"
+        "optimization:\n  relations:\n    - kind: must_exclude\n"
+        "      prs: ['1', '2', '3']\n",
+        encoding="utf-8",
+    )
+    code = main(
+        [
+            "optimize",
+            "--repo",
+            str(repo),
+            "--config",
+            str(config),
+            "--output",
+            str(tmp_path / "run"),
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["base_verification"]["outcome"] == "PASS"
+    assert payload["release_candidate"] is None
+    assert payload["verification_result"] in {"NOT_RUN", "UNRESOLVED"}
+    assert payload["verification_result"] != "PASS"
+    assert code == 4
+
+
 def test_verify_named_candidate(tmp_path, repo_factory, capsys):
     repo = repo_factory(fixtures.build_all_compatible)
     config = tmp_path / "rco.yaml"
@@ -198,6 +230,9 @@ def test_report_renders_persisted_json(tmp_path, capsys):
             "git_merges": 1,
             "elapsed_seconds": 0.1,
         },
+        "schema_version": 2,
+        "search_verdict": "PASS",
+        "verification_result": "NOT_RUN",
         "selected_count": 1,
         "selected_prs": ["1"],
         "merge_order": ["1"],
@@ -208,7 +243,11 @@ def test_report_renders_persisted_json(tmp_path, capsys):
     path = Path(tmp_path) / "report.json"
     path.write_text(json.dumps(report), encoding="utf-8")
     assert main(["report", "--input", str(path)]) == 0
-    assert "# RCO report" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "# RCO report" in out
+    assert "| base verification | PASS |" in out
+    assert "| historical search verdict | PASS |" in out
+    assert "| release-candidate verification | NOT_RUN |" in out
 
 
 def test_report_missing_file_fails(tmp_path, capsys):

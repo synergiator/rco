@@ -29,6 +29,10 @@ from rco.optimization import Relations, SearchProgress, SearchResult, search
 from rco.store import Store, cache_key, run_key
 from rco.verification import BackendUnavailable, Verifier, untrusted_local_refusal
 
+#: Report schema version. Version 2 separates base verification, the historical search verdict,
+#: and current release-candidate verification instead of reusing one field for all three.
+REPORT_SCHEMA_VERSION = 2
+
 
 @dataclass(slots=True)
 class EvaluatorStats:
@@ -465,7 +469,7 @@ def build_report(
         if pr.id not in selected_set
     ]
     report = {
-        "schema_version": 1,
+        "schema_version": REPORT_SCHEMA_VERSION,
         "generated_at": utc_now(),
         "repository": {
             "identity": snapshot.repo_identity,
@@ -551,9 +555,10 @@ def build_report(
             "git_merges": evaluator_stats.git_merges,
             "elapsed_seconds": round(elapsed_seconds, 3),
         },
-        "verification_result": (
-            str(fresh.outcome) if fresh is not None else str(base_evaluation.outcome)
+        "search_verdict": (
+            str(result.incumbent.outcome) if result.incumbent is not None else "NOT_RUN"
         ),
+        "verification_result": str(fresh.outcome) if fresh is not None else "NOT_RUN",
         "selected_count": len(selected),
         "selected_prs": selected,
         "merge_order": selected,
@@ -773,7 +778,10 @@ def render_markdown(report: dict[str, Any]) -> str:
         f" ({search_block['certified_relative_gap_percent']} %) |",
         *_estimate_rows(search_block),
         f"| base verification | {report['base_verification']['outcome']} |",
-        f"| coverage | {report['base_verification'].get('coverage_level', '—')} |",
+        f"| base coverage | {report['base_verification'].get('coverage_level', '—')} |",
+        f"| historical search verdict | {report.get('search_verdict', 'NOT_RUN')} |",
+        f"| release-candidate verification | "
+        f"{report.get('verification_result', 'NOT_RUN')} |",
         f"| evaluations | {report['accounting']['candidate_evaluations']} logical"
         f" (physical {report['accounting'].get('physical_evaluations', 0)}, "
         f"cache hits {report['accounting']['cache_hits']}, "
@@ -1489,6 +1497,7 @@ def run_command(command: list[str], cwd: Path) -> int:
 
 
 __all__ = [
+    "REPORT_SCHEMA_VERSION",
     "BatchEvaluator",
     "CandidateEvaluator",
     "EvaluatorStats",
