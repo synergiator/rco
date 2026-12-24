@@ -29,6 +29,7 @@ from rco.solver import (
     FailureObservation,
     certified_upper_bound,
     classify_failures,
+    propose_selection,
 )
 
 #: Signature of the expensive black-box oracle: ordered candidate -> evaluation.
@@ -445,6 +446,9 @@ def compute_bound(
         canonical=tuple(canonical) if canonical is not None else (),
         ordering=str(config.optimization.ordering),
         limit=solver_config.max_no_goods,
+        max_permutations_per_subset=config.optimization.max_permutations_per_subset,
+        max_permutation_size=config.optimization.max_permutation_size,
+        admissible=relations.admissible,
     )
     result = certified_upper_bound(
         ids,
@@ -510,6 +514,24 @@ def compute_bound(
 
 
 @dataclass(slots=True)
+class SolveVerifyLearnState:
+    """Loop state: verified incumbent, certified no-goods, and search-only tabu exclusions."""
+
+    incumbent: Evaluation | None = None
+    certified_nogoods: tuple[tuple[str, ...], ...] = ()
+    search_only_exclusions: list[tuple[str, ...]] = field(default_factory=list)
+    iterations: int = 0
+
+    def is_excluded(self, candidate: Iterable[str]) -> bool:
+        key = frozenset(candidate)
+        return any(frozenset(item) == key for item in self.search_only_exclusions)
+
+    def exclude(self, candidate: Sequence[str]) -> None:
+        if not self.is_excluded(candidate):
+            self.search_only_exclusions.append(tuple(candidate))
+
+
+@dataclass(slots=True)
 class SearchResult:
     status: Status
     incumbent: Evaluation | None = None
@@ -533,6 +555,8 @@ class SearchResult:
     notes: list[str] = field(default_factory=list)
     proofs: list[dict[str, Any]] = field(default_factory=list)
     bound: BoundAssessment | None = None
+    #: Solve-verify-learn loop state; ``search_only_exclusions`` is never certified.
+    solve_verify_learn: SolveVerifyLearnState = field(default_factory=SolveVerifyLearnState)
     #: Every distinct passing ordered candidate the search observed, in observation order.
     #: Final verification walks these ranked, so a contradicted incumbent has fallbacks.
     witnesses: list[Evaluation] = field(default_factory=list)
@@ -605,6 +629,11 @@ class SearchResult:
     @property
     def selected(self) -> tuple[str, ...]:
         return self.incumbent.candidate.ordered_ids if self.incumbent else ()
+
+    @property
+    def proposal_tabu(self) -> tuple[tuple[str, ...], ...]:
+        """Search-only proposal exclusions; never certified and never reported as proof."""
+        return tuple(self.solve_verify_learn.search_only_exclusions)
 
 
 # --------------------------------------------------------------------------------------
@@ -1085,6 +1114,131 @@ def delta_debug(
     return tuple(current)
 
 
+def _run_solve_verify_learn_loop(
+    canonical: Sequence[str],
+    *,
+    snapshot: Snapshot,
+    config: RunConfig,
+    relations: Relations,
+    evaluate: Evaluator,
+    observations: Sequence[FailureObservation],
+    evaluated_sets: set[frozenset[str]],
+    result: SearchResult,
+    ledger: BudgetLedger,
+    spent: Callable[[], bool],
+    checkpoint: Callable[[str], None],
+    budget: int,
+) -> None:
+    """Bounded CP-SAT solve-verify-learn loop over the existing evaluation budget.
+
+    Every iteration reproposes a maximal admissible set above the incumbent under the
+    search-only tabu set; only ``classify_failures`` may tighten the certified relaxation.
+    """
+    state = result.solve_verify_learn
+    solver_config = config.optimization.solver
+    if not solver_config.enabled:
+        return
+
+    def classify() -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...]]:
+        return classify_failures(
+            observations,
+            canonical=tuple(canonical),
+            ordering=str(config.optimization.ordering),
+            limit=solver_config.max_no_goods,
+            max_permutations_per_subset=config.optimization.max_permutations_per_subset,
+            max_permutation_size=config.optimization.max_permutation_size,
+            admissible=relations.admissible,
+        )
+
+    max_iterations = budget if budget > 0 else 256
+    while not spent() and state.iterations < max_iterations:
+        state.iterations += 1
+        checkpoint("solver_proposal")
+        proven, heuristic = classify()
+        state.certified_nogoods = proven
+        proposal = propose_selection(
+            canonical,
+            relations,
+            proven_nogoods=proven,
+            heuristic_nogoods=heuristic,
+            search_only_nogoods=tuple(state.search_only_exclusions),
+            seed=config.optimization.seed,
+            max_deterministic_time=solver_config.max_deterministic_time,
+        )
+        if not proposal.solved or not proposal.selection:
+            break
+        selection = tuple(proposal.selection)
+        candidate = snapshot.canonical(selection)
+        incumbent_ids = result.selected
+        if (
+            len(candidate) != len(selection)
+            or not relations.admissible(candidate)
+            or len(candidate) <= max(result.lower_bound, len(incumbent_ids))
+            or candidate == incumbent_ids
+        ):
+            break
+        if state.is_excluded(candidate) or frozenset(candidate) in evaluated_sets:
+            witness = next(
+                (
+                    item
+                    for item in result.witnesses
+                    if item.passed
+                    and frozenset(item.candidate.ordered_ids) == frozenset(candidate)
+                ),
+                None,
+            )
+            if witness is not None and result.adopt(witness):
+                result.notes.append(
+                    "incumbent improved by the CP-SAT maximal-selection proposal"
+                )
+                state.incumbent = result.incumbent
+                continue
+            state.exclude(candidate)
+            result.notes.append(
+                "the CP-SAT proposal repeated an evaluated set; recorded as search-only"
+            )
+            continue
+        orders = order_candidates(candidate, snapshot, config, relations)
+        if not orders:
+            state.exclude(candidate)
+            continue
+        remaining = ledger.remaining()
+        if (remaining is not None and len(orders) > remaining) or ledger.exhausted():
+            result.notes.append(
+                "the CP-SAT maximal-selection proposal was not evaluated: "
+                f"{len(orders)} evaluation(s) needed, not affordable within the budget"
+            )
+            break
+        probe = evaluate_subset(
+            candidate,
+            snapshot=snapshot,
+            config=config,
+            relations=relations,
+            evaluate=evaluate,
+            result=result,
+            ledger=ledger,
+        )
+        if probe is not None and probe.passed:
+            if result.adopt(probe):
+                result.notes.append(
+                    "incumbent improved by the CP-SAT maximal-selection proposal"
+                )
+            state.incumbent = result.incumbent
+            continue
+        if probe is None:
+            break
+        proven_after, _ = classify()
+        state.certified_nogoods = proven_after
+        if not any(frozenset(item) == frozenset(candidate) for item in proven_after):
+            state.exclude(candidate)
+        result.notes.append(
+            "the CP-SAT maximal-selection proposal did not verify; a relaxation maximum is "
+            "not a candidate"
+        )
+    state.certified_nogoods, _ = classify()
+    state.incumbent = result.incumbent
+
+
 def _probe_solver_proposal(
     assessment: BoundAssessment,
     *,
@@ -1179,8 +1333,9 @@ def adaptive_search(
 
     The certified bound is computed from declared relations and conclusive evidence only. A
     CP-SAT model is used when ``optimization.solver.enabled`` is set; otherwise the matching
-    bound is reported. Solver proposals are never evaluated: the evaluation budget belongs to
-    the deterministic search, and a relaxation maximum is not a candidate.
+    bound is reported. Solver proposals drive a bounded solve-verify-learn loop: each proposal
+    is a maximal admissible set strictly above the incumbent, and only conclusive evidence
+    covering the declared proof space may tighten the certified relaxation.
 
     ``progress`` carries a checkpoint in and back out. Recorded observations are replayed from
     the checkpoint instead of being evaluated again, so a resumed run continues where it
@@ -1408,12 +1563,9 @@ def adaptive_search(
         if greedy.incumbent and result.adopt(greedy.incumbent):
             result.notes.append(f"incumbent improved by {name} greedy")
 
-    # 3. A CP-SAT proposal: re-solve the model with the evidence gathered so far and propose
-    # its maximal selection. Proven no-goods make this a different — and usually larger — set
-    # than the whole-set probe, which is the "large promising candidate" role the specification
-    # gives the solver. It is a hypothesis, never a proof, and it runs before the random
-    # sampling below because a solver proposal is a better-targeted single candidate than a
-    # seeded random subset of the same size.
+    # 3. Bounded solve-verify-learn loop: keep proposing the CP-SAT model's maximal admissible
+    # selection strictly above the incumbent. Proven no-goods tighten the certified relaxation;
+    # search-only exclusions steer the next proposal without ever being reported as certified.
     checkpoint("solver_proposal")
     observations_at_proposal = len(observations)
     refreshed = compute_bound(
@@ -1427,18 +1579,19 @@ def adaptive_search(
     if refreshed.value <= result.upper_bound:
         result.bound = refreshed
         result.upper_bound = refreshed.value
-    _probe_solver_proposal(
-        refreshed,
+    _run_solve_verify_learn_loop(
+        canonical,
         snapshot=snapshot,
         config=config,
         relations=relations,
-        canonical=canonical,
         evaluate=evaluate,
+        observations=observations,
         evaluated_sets=evaluated_sets,
         result=result,
-        budget=budget,
-        spent=spent,
         ledger=ledger,
+        spent=spent,
+        checkpoint=checkpoint,
+        budget=budget,
     )
 
     # 4. Seeded random subsets, largest first, to escape greedy local optima. Subsets are

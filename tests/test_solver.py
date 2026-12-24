@@ -802,6 +802,76 @@ def test_failed_proposal_is_not_promoted_to_a_solution():
     assert result.upper_bound >= 3
 
 
+def test_solve_verify_learn_iterates_past_failed_proposals():
+    snapshot = make_snapshot([str(index) for index in range(1, 6)])
+    feasible = {frozenset({"3"}), frozenset({"3", "4", "5"})}
+    result = adaptive_search(
+        snapshot.canonical_ids, snapshot=snapshot, config=solver_config(),
+        evaluate=FamilyOracle(feasible), relations=Relations(),
+    )
+    assert result.lower_bound == 3 and set(result.selected) == {"3", "4", "5"}
+    assert result.solve_verify_learn.iterations > 1
+    assert any("did not verify" in note for note in result.notes)
+    assert any("incumbent improved by the CP-SAT" in note for note in result.notes)
+
+
+def test_exact_assignment_nogood_never_excludes_supersets():
+    superset = certified_upper_bound(["1", "2", "3"], Relations(), proven_nogoods=[("1", "2")])
+    assert superset.bound == 3 and set(superset.selection) == {"1", "2", "3"}
+    exact = certified_upper_bound(["1", "2"], Relations(), proven_nogoods=[("1", "2")])
+    assert exact.bound == 1 and len(exact.selection) == 1
+
+
+def test_permutation_no_good_is_proven_only_over_the_declared_order_space():
+    canonical = ["1", "2", "3"]
+    complete = [FailureObservation(order, True) for order in itertools.permutations(canonical)]
+
+    def proven(observations, cap=8):
+        return classify_failures(
+            observations, canonical=canonical, ordering="permutation",
+            max_permutations_per_subset=cap, max_permutation_size=6,
+            admissible=Relations().admissible,
+        )
+
+    assert proven(complete) == ((("1", "2", "3"),), ())
+    partial_proven, partial_heuristic = proven(complete[:-1])
+    assert partial_proven == () and len(partial_heuristic) == 5
+    mixed = [*complete[:-1], FailureObservation(complete[-1].ordered_ids, False)]
+    assert proven(mixed)[0] == ()
+    pair = [FailureObservation(("1", "2"), True), FailureObservation(("2", "1"), True)]
+    assert proven(pair, cap=1) == ((), (("1", "2"), ("2", "1")))
+
+
+@pytest.mark.parametrize("outcome", [Outcome.TIMEOUT, Outcome.FLAKY, Outcome.UNRESOLVED])
+def test_inconclusive_outcomes_never_constrain_the_certified_model(outcome):
+    snapshot = make_snapshot(["1", "2", "3"])
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        return Evaluation(candidate=Candidate(order), outcome=outcome, duration_ms=0)
+
+    result = adaptive_search(
+        snapshot.canonical_ids, snapshot=snapshot, config=solver_config(),
+        evaluate=evaluate, relations=Relations(),
+    )
+    assert result.bound is not None and result.upper_bound == 3
+    assert result.bound.certified_constraint_count == 0 and result.proposal_tabu
+
+
+def test_proposal_tabu_is_never_reported_as_certified():
+    snapshot = make_snapshot(["1", "2", "3"])
+    result = adaptive_search(
+        snapshot.canonical_ids, snapshot=snapshot,
+        config=solver_config("permutation", max_permutations_per_subset=1),
+        evaluate=FamilyOracle(set()), relations=Relations(),
+    )
+    assert result.proposal_tabu and result.bound is not None
+    assert result.bound.certified_constraint_count == 0
+    tabu_sets = {frozenset(item) for item in result.proposal_tabu}
+    constraints = result.bound.to_dict()["constraints"]
+    assert all(item["provenance"] != "proven"
+               for item in constraints if frozenset(item["prs"]) in tabu_sets)
+
+
 # --------------------------------------------------------------------------------------
 # Report provenance
 # --------------------------------------------------------------------------------------
@@ -882,7 +952,7 @@ def test_uncertified_bound_is_labelled_an_estimate(repo_factory, tmp_path):
     report, _ = run_optimize(
         repo_path=str(repo),
         base_ref="main",
-        config=solver_config("permutation"),
+        config=solver_config("permutation", max_permutations_per_subset=1),
         config_path=None,
         output_dir=tmp_path / "estimated",
     )

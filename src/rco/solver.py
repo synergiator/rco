@@ -14,7 +14,9 @@ model. This module deliberately has no dependency on ``rco.runner``, ``rco.optim
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import itertools
+import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
@@ -171,39 +173,68 @@ def classify_failures(
     canonical: Sequence[str],
     ordering: str,
     limit: int | None = None,
+    max_permutations_per_subset: int | None = None,
+    max_permutation_size: int | None = None,
+    admissible: Callable[[Sequence[str]], bool] | None = None,
 ) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...]]:
     """Split observed failures into proven and heuristic no-goods.
 
-    The model's variables select *sets*, so a no-good can only express a statement about a set.
-    That statement is proven when the set has exactly one candidate order in the declared search
-    space and that order failed conclusively:
-
-    * ``canonical`` ordering — one candidate order per subset, and the recorded failure is that
-      order. The no-good excludes exactly that set, which is what the evidence supports.
-    * ``permutation`` ordering — the explored orders are a *sample* bounded by
-      ``max_permutations_per_subset`` and ``max_permutation_size``, and "set S fails" is not
-      even expressible: the same set may pass in an order the search never tried. Any no-good
-      is therefore heuristic and stays out of the certified model.
-
-    An observation whose evaluated order is not the canonical order of its own identities is
-    also heuristic: the outcome is evidence about that permutation, not about the set. That is
-    what happens under permutation ordering and when an evaluator reports a reordered candidate.
-
-    Inconclusive outcomes (timeout, flake, infrastructure error, unresolved) are never evidence
-    and are dropped here, before any constraint is built.
+    A no-good is proven when the evidence covers every admissible order in the declared order
+    space and every one of those orders failed conclusively. Under ``canonical`` ordering the
+    space is the set's canonical order; under ``permutation`` ordering the set must fit
+    ``max_permutation_size`` and its factorial within ``max_permutations_per_subset`` and every
+    admissible permutation must have been conclusively evaluated. Anything sampled, partial or
+    inconclusive is heuristic; inconclusive outcomes are never evidence.
     """
     rank = _ranks(canonical)
     canonical_policy = ordering == "canonical"
-    proven: list[tuple[str, ...]] = []
-    heuristic: list[tuple[str, ...]] = []
+    permutation_space = (
+        not canonical_policy
+        and max_permutations_per_subset is not None
+        and max_permutation_size is not None
+    )
     seen: set[tuple[str, ...]] = set()
+    records: list[tuple[tuple[str, ...], bool]] = []
+    by_set: dict[frozenset[str], dict[tuple[str, ...], bool]] = {}
     for observation in observations:
         ids = tuple(observation.ordered_ids)
-        if not ids or not observation.conclusive:
-            continue
-        if ids in seen:
+        if not ids or ids in seen:
             continue
         seen.add(ids)
+        conclusive = bool(observation.conclusive)
+        records.append((ids, conclusive))
+        if permutation_space and all(pr_id in rank for pr_id in ids):
+            by_set.setdefault(frozenset(ids), {})[ids] = conclusive
+
+    complete: dict[frozenset[str], tuple[str, ...]] = {}
+    if permutation_space:
+        for key, evaluated in by_set.items():
+            if not 2 <= len(key) <= int(max_permutation_size):
+                continue
+            if math.factorial(len(key)) > int(max_permutations_per_subset):
+                continue
+            canonical_ids = tuple(pr_id for pr_id in canonical if pr_id in key)
+            space = [
+                order
+                for order in itertools.permutations(canonical_ids)
+                if admissible is None or admissible(order)
+            ]
+            if space and all(evaluated.get(order) is True for order in space):
+                complete[key] = canonical_ids
+
+    proven: list[tuple[str, ...]] = []
+    heuristic: list[tuple[str, ...]] = []
+    handled: set[frozenset[str]] = set()
+    for ids, conclusive in records:
+        key = frozenset(ids)
+        if key in complete:
+            if key not in handled:
+                handled.add(key)
+                if limit is None or len(proven) < limit:
+                    proven.append(complete[key])
+            continue
+        if not conclusive:
+            continue
         certifying = (
             canonical_policy
             and all(pr_id in rank for pr_id in ids)
@@ -211,10 +242,8 @@ def classify_failures(
         )
         if not certifying:
             heuristic.append(ids)
-            continue
-        if limit is not None and len(proven) >= limit:
-            continue
-        proven.append(ids)
+        elif limit is None or len(proven) < limit:
+            proven.append(ids)
     return tuple(proven), tuple(heuristic)
 
 
@@ -285,6 +314,7 @@ def certified_upper_bound(
     heuristic_nogoods: Sequence[Sequence[str]] = (),
     seed: int = 20260101,
     max_deterministic_time: float = 30.0,
+    _search_only_nogoods: Sequence[Sequence[str]] = (),
 ) -> BoundResult:
     """Solve the relaxed model and return its maximum cardinality.
 
@@ -295,6 +325,9 @@ def certified_upper_bound(
     Determinism: one search worker, a fixed seed, deterministic branching and a deterministic
     time limit. The second stage fixes the optimum cardinality and minimises the rank weight so
     the implied selection does not depend on the solver's internal tie-breaking.
+
+    ``_search_only_nogoods`` is the private proposal path used by ``propose_selection``:
+    the exclusions shape only the returned selection and are never reported as constraints.
     """
     pool = list(dict.fromkeys(candidates))
     constraints, absent_groups = _structural_constraints(pool, relations)
@@ -362,6 +395,17 @@ def certified_upper_bound(
     try:
         model = cp_model.CpModel()
         variables = {pr_id: model.new_bool_var(f"x_{index}") for index, pr_id in enumerate(pool)}
+
+        def add_exact_nogood(ids: Sequence[str]) -> None:
+            members = [pr_id for pr_id in ids if pr_id in variables]
+            if not members:
+                return
+            excluded = set(members)
+            model.add(
+                sum(1 - variables[pr_id] for pr_id in members)
+                + sum(variables[pr_id] for pr_id in pool if pr_id not in excluded)
+                >= 1
+            )
         for constraint in constraints:
             if not constraint.applied:
                 continue
@@ -387,17 +431,13 @@ def certified_upper_bound(
                     sum(variables[pr_id] for pr_id in present) == len(present) * indicator
                 )
             elif constraint.kind == "nogood":
-                members = [pr_id for pr_id in constraint.prs if pr_id in variables]
-                excluded = set(members)
-                model.add(
-                    sum(1 - variables[pr_id] for pr_id in members)
-                    + sum(variables[pr_id] for pr_id in pool if pr_id not in excluded)
-                    >= 1
-                )
+                add_exact_nogood(constraint.prs)
         for group_members in absent_groups:
             for pr_id in group_members:
                 if pr_id in variables:
                     model.add(variables[pr_id] == 0)
+        for ids in _search_only_nogoods:
+            add_exact_nogood(ids)
 
         total = sum(variables.values()) if variables else 0
         model.maximize(total)
@@ -453,6 +493,34 @@ def certified_upper_bound(
         )
 
 
+def propose_selection(
+    candidates: Sequence[str],
+    relations: RelationSource,
+    *,
+    proven_nogoods: Sequence[Sequence[str]] = (),
+    heuristic_nogoods: Sequence[Sequence[str]] = (),
+    search_only_nogoods: Sequence[Sequence[str]] = (),
+    seed: int = 20260101,
+    max_deterministic_time: float = 30.0,
+) -> BoundResult:
+    """Generate a maximal admissible search proposal under separate exclusions.
+
+    ``proven_nogoods`` are the certified relaxation; ``search_only_nogoods`` are exact
+    assignment exclusions that shape candidate generation only and are never reported as
+    constraints. The returned ``bound`` reflects those exclusions and is not a certified upper
+    bound; the caller verifies the returned ``selection`` as a proposal.
+    """
+    return certified_upper_bound(
+        candidates,
+        relations,
+        proven_nogoods=proven_nogoods,
+        heuristic_nogoods=heuristic_nogoods,
+        seed=seed,
+        max_deterministic_time=max_deterministic_time,
+        _search_only_nogoods=search_only_nogoods,
+    )
+
+
 def _canonical_selection(
     model: Any,
     variables: dict[str, Any],
@@ -485,4 +553,5 @@ __all__ = [
     "certified_upper_bound",
     "classify_failures",
     "cp_sat_available",
+    "propose_selection",
 ]
