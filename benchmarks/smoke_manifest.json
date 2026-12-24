@@ -1,0 +1,15 @@
+{
+  "schema_version": 1, "name": "rco-offline-smoke", "suite": "smoke", "mode": "offline", "budget": 64, "seed": 17,
+  "policy": {"ordering": "canonical", "network": false},
+  "algorithms": ["fifo", "exhaustive", "adaptive"],
+  "fixture_catalogue": {
+    "path": "benchmarks/fixture_catalogue.json",
+    "checksum": "sha256:3edbda3b030f4c7a5d553edc3e14ad1c3dfc19fcf2297a73a349522c89e1b1c4",
+    "license": "MIT",
+    "revision": "rco-synthetic-fixtures-v1"
+  },
+  "cases": [
+    "all-compatible", "one-pr-blocks-many", "pairwise-textual-conflict", "pairwise-semantic-conflict", "three-way-semantic-conflict", "dependencies", "cycles", "duplicates", "non-monotonic-repair-by-addition", "individually-failing-succeed-together",
+    "order-dependent-feasibility", "final-pass-intermediate-failure", "flaky-test", "infrastructure-failure", "failing-base", "multiple-equally-optimal-subsets", "timeout", "stale-cache", "resume"
+  ]
+}
