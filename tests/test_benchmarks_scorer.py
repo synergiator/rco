@@ -75,3 +75,42 @@ def test_invalid_order_is_rejected() -> None:
 
 def test_unsupported_claim_is_rejected() -> None:
     _rejects([_row(status="CERTIFIED_OPTIMAL")], _truth([["a"], ["a", "b"]], 2))
+
+
+def test_zero_oracle_optimum_yields_null_gap_without_division() -> None:
+    truth = _truth([["a"]], 0)
+    row = _row(order=["a"], lower_bound=0, upper_bound=1, status="FEASIBLE")
+    with tempfile.TemporaryDirectory() as temp:
+        result = score_frozen(_write(Path(temp), [row]), truth)
+    assert result["oracle_gap_percent"] is None
+    assert result["rows"][0]["oracle_gap_percent"] is None
+    encoded = json.dumps(result)
+    assert '"oracle_gap_percent": null' in encoded
+    assert "Infinity" not in encoded
+    assert "NaN" not in encoded
+
+
+def test_unsupported_with_null_outcome_is_not_reported_as_pass() -> None:
+    truth = _truth([["a"], ["a", "b"]], 2)
+    row = _row(status="UNSUPPORTED", verification_outcome=None)
+    with tempfile.TemporaryDirectory() as temp:
+        result = score_frozen(_write(Path(temp), [row]), truth)
+    assert result["status"] == "UNSUPPORTED"
+    assert result["verification_outcome"] is None
+    assert result["verification_outcome"] != "PASS"
+    scored = result["rows"][0]
+    assert scored["status"] == "UNSUPPORTED"
+    assert scored["verification_outcome"] is None
+    assert scored["verification_outcome"] != "PASS"
+    assert scored["verification_outcome"] != scored["status"]
+
+
+def test_verification_outcome_is_not_derived_from_status() -> None:
+    truth = _truth([["a"], ["a", "b"]], 2)
+    row = _row(status="OPTIMAL", verification_outcome="FAIL")
+    with tempfile.TemporaryDirectory() as temp:
+        result = score_frozen(_write(Path(temp), [row]), truth)
+    assert result["status"] == "OPTIMAL"
+    assert result["verification_outcome"] == "FAIL"
+    assert result["rows"][0]["status"] == "OPTIMAL"
+    assert result["rows"][0]["verification_outcome"] == "FAIL"
