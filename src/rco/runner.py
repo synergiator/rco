@@ -565,6 +565,7 @@ def build_report(
         "excluded_prs": excluded,
         "release_candidate": None,
         "exported_ref": exported_ref,
+        "export": None,
         "final_verification": final_verification
         or {
             "budget": config.verification.final_verification_budget,
@@ -581,6 +582,21 @@ def build_report(
     if fresh is not None and fresh.outcome is Outcome.PASS:
         coverage = _gate_coverage(fresh.steps)
         level = _coverage_level(fresh.steps)
+        if exported_ref:
+            report["export"] = {
+                "ref": exported_ref,
+                "commit_sha": fresh.result_sha,
+                "tree_sha": fresh.tree_sha,
+                "order": list(fresh.candidate.ordered_ids),
+                "snapshot_digest": snapshot.snapshot_digest(),
+                "evidence_identity": config.evidence_identity(),
+                "local_reference": True,
+                "published": False,
+                "note": (
+                    "This export is a local Git reference, not a publication; nothing was "
+                    "pushed or published."
+                ),
+            }
         report["release_candidate"] = {
             "verified": True,
             "fresh_verification": True,
@@ -868,6 +884,10 @@ def render_markdown(report: dict[str, Any]) -> str:
             ran = ", ".join(k for k, v in rc.get("coverage", {}).items() if v) or "none"
             lines.append(f"- coverage: {rc.get('coverage_level', '—')} (executed gates: {ran})")
             lines.append(f"- exported ref: `{report['exported_ref']}`")
+            lines.append(
+                "- export scope: local Git reference only, not publication "
+                "(nothing was pushed or published)"
+            )
         else:
             lines.append(f"- not verified: {rc.get('reason', '')}")
     if search_block["notes"]:
@@ -1185,9 +1205,17 @@ def _run_optimize_impl(
             )
             if attempt.outcome is Outcome.PASS and attempt.result_sha:
                 fresh = attempt
+                candidate_identity = tuple(
+                    (pr_id, snapshot.by_id[pr_id].sha) for pr_id in order
+                )
                 exported_ref = git_ops.export_ref(
                     repo,
-                    f"verified/{snapshot.base_sha[:8]}-{len(order)}prs",
+                    git_ops.verified_ref_name(
+                        snapshot_digest=snapshot.snapshot_digest(),
+                        candidate=candidate_identity,
+                        evidence_identity=config.evidence_identity(),
+                        commit=attempt.result_sha,
+                    ),
                     attempt.result_sha,
                 )
                 if was_quarantined:
