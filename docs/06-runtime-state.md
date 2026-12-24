@@ -13,7 +13,7 @@ Persist snapshots, PR metadata, ordered candidates, intermediate integration sta
 Emit complete JSON and human-readable Markdown. Fields at minimum:
 
 - repository, base_sha, total_open_prs, eligible_prs, snapshot/config/environment identity and both policies;
-- selected_count, selected_prs, excluded_prs (with evidence/reasons for each), merge_order, release_candidate_sha/tree_sha, verification result;
+- selected_count, selected_prs, excluded_prs (with evidence/reasons for each), merge_order, release_candidate_sha/tree_sha, base verification, historical search verdict, and current release-candidate verification;
 - optimization_status, lower_bound, upper_bound, optimality_gap_percent, candidate_evaluations, cache_hits, test executions, resource use.
 
 Statuses: `OPTIMAL`, `FEASIBLE`, `BUDGET_EXHAUSTED`, `INFEASIBLE`, `UNKNOWN`. Report verification separately from search status. OPTIMAL needs a sound proof within the declared policy; INFEASIBLE requires proof that no admissible candidate exists. If no verified incumbent exists, do not claim a feasible lower-bound witness. With verified incumbent size L, use certified upper bound U from sound constraints/proof or K; report certified absolute gap U−L and define relative bound (U−L)/U when U>0, explicitly handle zero. Distinguish estimated gaps from certified bounds and external oracle gaps. A budget-expired run may still contain a verified feasible candidate. Do not export an unverified candidate as PASS. All selected/excluded arrays and counts must agree. Distinguish proven incompatibility, explicit exclusion, solution-dependent exclusion, unknown and budget exhaustion. Export local ref/bundle and replay metadata.

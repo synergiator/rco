@@ -362,6 +362,7 @@ def test_base_failure_blocks_optimization(repo_factory, tmp_path):
         output_dir=tmp_path / "out",
     )
     assert report["base_verification"]["outcome"] == str(Outcome.TEST_FAILURE)
+    assert report["verification_result"] == "NOT_RUN"
     assert report["selected_count"] == 0
     assert report["release_candidate"] is None
     assert result.status is Status.UNKNOWN
@@ -451,6 +452,25 @@ def test_incremental_policy_accepts_clean_prefix_chain(repo_factory, tmp_path):
 # -- helper coverage -----------------------------------------------------------------
 
 
+def test_passing_base_without_rc_is_not_reported_as_rc_pass(repo_factory, tmp_path):
+    repo = repo_factory(fixtures.build_all_compatible)
+    config = config_for(
+        relations=[{"kind": "must_exclude", "prs": ["1", "2", "3"]}]
+    )
+    report, _ = optimize(repo, config, tmp_path)
+    assert report["schema_version"] == 2
+    assert report["base_verification"]["outcome"] == str(Outcome.PASS)
+    assert report["search_verdict"] in {"NOT_RUN", "UNRESOLVED"}
+    assert report["verification_result"] in {"NOT_RUN", "UNRESOLVED"}
+    assert report["verification_result"] != str(Outcome.PASS)
+    assert report["release_candidate"] is None
+    markdown = render_markdown(report)
+    assert "| base verification | PASS |" in markdown
+    assert "| historical search verdict |" in markdown
+    assert "| release-candidate verification |" in markdown
+    assert "| release-candidate verification | PASS |" not in markdown
+
+
 def test_report_contains_the_declared_output_contract(repo_factory, tmp_path):
     """docs/06-runtime-state.md names fields the report must carry."""
     repo = repo_factory(fixtures.build_all_compatible)
@@ -460,10 +480,14 @@ def test_report_contains_the_declared_output_contract(repo_factory, tmp_path):
         "selected_prs",
         "excluded_prs",
         "merge_order",
+        "search_verdict",
         "verification_result",
         "exported_ref",
     }
     assert required <= set(report)
+    assert report["schema_version"] == 2
+    assert report["search_verdict"] == str(Outcome.PASS)
+    assert report["verification_result"] == str(Outcome.PASS)
     assert {"base_sha", "identity", "base_ref"} <= set(report["repository"])
     assert {"total_open_prs", "eligible_prs"} <= set(report["snapshot"])
     assert {"optimization_status", "lower_bound", "upper_bound", "optimality_gap_percent"} <= set(

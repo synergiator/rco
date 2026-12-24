@@ -79,6 +79,13 @@ recorded, or a PASS without a resolvable commit and tree, is `UNRESOLVED` and is
 it fails, `release_candidate` carries the outcome and the detail beside `verified: false`, so the
 reader can tell a failing gate from an infrastructure error.
 
+**Report verification facts.** Report schema version 2 separates `base_verification` (the base
+evaluation outcome), `search_verdict` (the historical search evaluation verdict), and
+`verification_result` (the current release-candidate verification). When no release candidate
+exists, `verification_result` is `NOT_RUN` rather than falling back to the base outcome; the CLI
+exits 0 only when a release candidate is freshly verified. Both report JSON and Markdown render the
+three facts explicitly.
+
 **Final verification and recovery** (ADR-023): search records every distinct passing witness, and
 final verification walks the ranked shortlist (cardinality descending, canonical tie-break) within
 `verification.final_verification_budget`, a budget separate from the search budget. A non-PASS
