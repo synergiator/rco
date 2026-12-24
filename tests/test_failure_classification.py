@@ -156,24 +156,18 @@ def test_explicit_exit_124_is_a_failing_test_not_a_timeout(tmp_path):
     assert result.outcome is Outcome.TEST_FAILURE
 
 
-def test_signal_termination_is_inconclusive(tmp_path, monkeypatch):
+def test_signal_termination_is_inconclusive(tmp_path):
     """A process removed by a signal says nothing about the candidate."""
-    monkeypatch.setattr(
-        subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], -9, "", "")
-    )
-    result = Verifier(config()).verify(tmp_path)
+    result = Verifier(config("kill -9 $$")).verify(tmp_path)
+    assert result.steps[0].exit_code == -9
     assert result.outcome in NON_CONCLUSIVE
     assert result.outcome is not Outcome.PASS
 
 
 @pytest.mark.parametrize("returncode", [-9, -15, -6])
-def test_negative_return_codes_are_inconclusive(tmp_path, monkeypatch, returncode):
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], returncode, "", ""),
-    )
-    result = Verifier(config()).verify(tmp_path)
+def test_negative_return_codes_are_inconclusive(tmp_path, returncode):
+    result = Verifier(config(f"kill -{abs(returncode)} $$")).verify(tmp_path)
+    assert result.steps[0].exit_code == returncode
     assert result.outcome in NON_CONCLUSIVE
 
 
@@ -329,14 +323,10 @@ def test_a_gate_that_cannot_start_is_infrastructure_and_carries_the_error(tmp_pa
     assert "docker" in result.steps[0].log_tail
 
 
-def test_a_timed_out_step_records_no_exit_code_and_the_timeout_flag(tmp_path, monkeypatch):
+def test_a_timed_out_step_records_no_exit_code_and_the_timeout_flag(tmp_path):
     """The timeout is recorded by the verifier's timer, not inferred from an exit status."""
 
-    def timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout"))
-
-    monkeypatch.setattr(subprocess, "run", timeout)
-    result = Verifier(config("true")).verify(tmp_path)
+    result = Verifier(config("sleep 5", timeout_seconds=1)).verify(tmp_path)
     assert result.outcome is Outcome.TIMEOUT
     step = result.steps[0]
     assert step.timed_out is True
@@ -344,15 +334,11 @@ def test_a_timed_out_step_records_no_exit_code_and_the_timeout_flag(tmp_path, mo
     assert step.start_failed is False
 
 
-def test_timeout_and_start_failure_survive_the_serialization_round_trip(tmp_path, monkeypatch):
+def test_timeout_and_start_failure_survive_the_serialization_round_trip(tmp_path):
     """A stored verdict must not lose how the step ended."""
     from rco.store import evaluation_from_dict
 
-    def timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout"))
-
-    monkeypatch.setattr(subprocess, "run", timeout)
-    timed_out = Verifier(config("true")).verify(tmp_path)
+    timed_out = Verifier(config("sleep 5", timeout_seconds=1)).verify(tmp_path)
     payload = {
         "candidate": {"ordered_ids": []},
         "outcome": str(timed_out.outcome),

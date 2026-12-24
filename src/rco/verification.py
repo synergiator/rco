@@ -9,10 +9,13 @@ declared resource limits and, by default, no network.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -83,6 +86,119 @@ def _allowed_runtime_env() -> dict[str, str]:
 
 def _engine_env() -> dict[str, str]:
     return {key: os.environ[key] for key in ENGINE_ENV_ALLOWLIST if key in os.environ}
+
+
+
+#: Runs the local shell as a reaping supervisor: on Linux it becomes a child subreaper so
+#: orphaned grandchildren are reaped instead of left as zombies, and it survives SIGTERM long
+#: enough to reap them (escalating to SIGKILL before the verifier's own SIGKILL). Its
+#: stdout/stderr are inherited. The first argument is the escalation delay in seconds.
+_LOCAL_STEP_WRAPPER = """
+import ctypes, os, signal, subprocess, sys, time
+try:
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+except Exception:
+    pass
+escalate_after = float(sys.argv[1])
+state = {"code": None, "terminated": None}
+
+def on_term(*_):
+    if state["terminated"] is None:
+        state["terminated"] = time.monotonic()
+
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+child = subprocess.Popen(sys.argv[2:])
+
+def reap():
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return False
+        if pid == 0:
+            return True
+        if pid == child.pid:
+            state["code"] = os.waitstatus_to_exitcode(status)
+
+while True:
+    has_children = reap()
+    if not has_children:
+        break
+    if (
+        state["terminated"] is not None
+        and time.monotonic() - state["terminated"] > escalate_after
+    ):
+        try:
+            listed = open(f"/proc/self/task/{os.getpid()}/children").read().split()
+        except Exception:
+            listed = []
+        for raw in listed:
+            try:
+                os.kill(int(raw), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    time.sleep(0.02)
+
+code = state["code"] if state["code"] is not None else 0
+if code < 0:
+    sig = -code
+    try:
+        signal.signal(sig, signal.SIG_DFL)
+    except Exception:
+        pass
+    os.kill(os.getpid(), sig)
+sys.exit(code)
+"""
+
+
+def _send_group_signal(process: subprocess.Popen[str], signal_number: int) -> None:
+    """Signal the local step's process group, or the direct child on platforms without them."""
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal_number)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        if signal_number == signal.SIGKILL:
+            process.kill()
+        else:
+            process.terminate()
+    except ProcessLookupError:
+        pass
+
+
+def _local_group_exists(process: subprocess.Popen[str]) -> bool:
+    if os.name != "posix":
+        return process.poll() is None
+    try:
+        os.killpg(process.pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_local_process(process: subprocess.Popen[str]) -> None:
+    """SIGTERM the process group, wait a bounded grace period, then SIGKILL and reap it."""
+    _send_group_signal(process, signal.SIGTERM)
+    deadline = time.monotonic() + STOP_GRACE_SECONDS
+    while True:
+        leader_done = process.poll() is not None
+        group_done = not _local_group_exists(process)
+        if leader_done and group_done:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+    _send_group_signal(process, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=STOP_GRACE_SECONDS)
 
 
 class BackendUnavailable(RuntimeError):
@@ -547,28 +663,39 @@ class Verifier:
     def _run_local_step(
         self, worktree: Path, category: str, index: int, command: str
     ) -> StepResult:
+        """Run one local gate command with bounded process-group termination.
+
+        On POSIX the shell starts in a new session/process group, so descendants share its
+        group. On timeout, cancellation (``KeyboardInterrupt``/``CancelledError``) or any other
+        exception the whole group receives SIGTERM, the group is given a bounded grace period,
+        then it receives SIGKILL and the direct child is reaped. Windows has no POSIX process
+        groups: termination there is best-effort and only targets the direct child, so
+        descendants may survive. A real timeout is recorded via ``timed_out`` and never as
+        exit code 124; a command that genuinely returns 124 is an ordinary command result.
+        """
         started = time.monotonic()
+        argv = (
+            [
+                sys.executable,
+                "-c",
+                _LOCAL_STEP_WRAPPER,
+                str(STOP_GRACE_SECONDS / 2),
+                "/bin/sh",
+                "-c",
+                command,
+            ]
+            if os.name == "posix"
+            else ["/bin/sh", "-c", command]
+        )
         try:
-            completed = subprocess.run(
-                ["/bin/sh", "-c", command],
+            process = subprocess.Popen(
+                argv,
                 cwd=str(worktree),
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 env=self._base_env(),
-                timeout=self.verification.timeout_seconds,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            return StepResult(
-                name=f"{category}-{index}",
-                category=category,
-                command=command,
-                exit_code=None,
-                duration_ms=int((time.monotonic() - started) * 1000),
-                log_tail=self._redact(
-                    _tail((exc.stdout or "") if isinstance(exc.stdout, str) else "")
-                ),
-                timed_out=True,
+                start_new_session=os.name == "posix",
             )
         except OSError as exc:
             return StepResult(
@@ -580,16 +707,45 @@ class Verifier:
                 log_tail=str(exc),
                 start_failed=True,
             )
+        try:
+            stdout, stderr = process.communicate(
+                timeout=self.verification.timeout_seconds
+            )
+        except subprocess.TimeoutExpired:
+            _terminate_local_process(process)
+            try:
+                stdout, stderr = process.communicate(timeout=STOP_GRACE_SECONDS)
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                stdout, stderr = "", ""
+            return StepResult(
+                name=f"{category}-{index}",
+                category=category,
+                command=command,
+                exit_code=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                log_tail=self._redact(
+                    _tail(
+                        (stdout or "")
+                        + ("\n" + stderr if stderr else "")
+                    )
+                ),
+                timed_out=True,
+            )
+        except BaseException:
+            _terminate_local_process(process)
+            with contextlib.suppress(BaseException):
+                process.communicate(timeout=STOP_GRACE_SECONDS)
+            raise
         return StepResult(
             name=f"{category}-{index}",
             category=category,
             command=command,
-            exit_code=completed.returncode,
+            exit_code=process.returncode,
             duration_ms=int((time.monotonic() - started) * 1000),
             log_tail=self._redact(
                 _tail(
-                    (completed.stdout or "")
-                    + ("\n" + completed.stderr if completed.stderr else "")
+                    (stdout or "")
+                    + ("\n" + stderr if stderr else "")
                 )
             ),
         )
