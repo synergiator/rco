@@ -15,12 +15,13 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from rco.models import Exclusion, PullRequest, Snapshot
+from rco.models import Exclusion, PullRequest, Snapshot, digest
 
 FIXED_IDENT = {
     "GIT_AUTHOR_NAME": "RCO",
@@ -677,11 +678,51 @@ def integrate(
     )
 
 
+def verified_ref_name(
+    *,
+    snapshot_digest: str,
+    candidate: Sequence[tuple[str, str]],
+    evidence_identity: Mapping[str, Any],
+    commit: str,
+) -> str:
+    """Name an exported candidate ref by its full identity and verified commit."""
+    identity = digest(
+        {
+            "snapshot_digest": snapshot_digest,
+            "candidate": [list(item) for item in candidate],
+            "evidence_identity": dict(evidence_identity),
+        }
+    )
+    return f"refs/rco/verified/{identity}-{commit}"
+
+
 def export_ref(repo: Path, name: str, commit: str) -> str:
-    """Record the verified candidate as a local ref (never pushed, never upstream)."""
+    """Record the verified candidate as an immutable local ref (never pushed or published).
+
+    Creation is compare-and-create against the all-zero object name. Re-exporting the same
+    commit succeeds idempotently; an existing ref pointing at a different commit is refused
+    without overwriting it.
+    """
     full = name if name.startswith("refs/") else f"refs/rco/{name}"
-    run_git(["update-ref", full, commit], repo)
-    return full
+    resolved = resolve_commit(repo, commit)
+    created = run_git(
+        ["update-ref", full, resolved, "0" * len(resolved)], repo, check=False
+    )
+    if created.returncode == 0:
+        return full
+    existing = run_git(["rev-parse", "--verify", "--quiet", full], repo, check=False)
+    if existing.returncode == 0:
+        current = existing.stdout.strip()
+        if current == resolved:
+            return full
+        raise GitError(
+            f"export ref {full} already exists at {current}; refusing to overwrite it with "
+            f"{resolved}: exported candidate refs are immutable"
+        )
+    raise GitError(
+        f"cannot create export ref {full} at {resolved}: "
+        f"{(created.stderr or created.stdout).strip()}"
+    )
 
 
 def export_bundle(repo: Path, destination: Path, ref: str) -> Path:
