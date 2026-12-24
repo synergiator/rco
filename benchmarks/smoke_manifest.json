@@ -1,0 +1,44 @@
+{
+  "algorithms": [
+    "fifo",
+    "exhaustive",
+    "adaptive"
+  ],
+  "budget": 64,
+  "cases": [
+    "all-compatible",
+    "one-blocks-many",
+    "pairwise-textual",
+    "pairwise-semantic",
+    "three-way-semantic",
+    "dependencies",
+    "dependency-cycle",
+    "duplicate",
+    "nonmonotone-repair",
+    "joint-pass",
+    "order-sensitive",
+    "prefix-failure",
+    "flaky",
+    "infrastructure",
+    "failing-base",
+    "tied-optima",
+    "timeout",
+    "stale-cache",
+    "resume"
+  ],
+  "fixture_catalogue": {
+    "checksum": "sha256:3da1c1d7ec8c2e6b08fb29339c462a76bff3e1192c8cd4a36bb6abb3a0390617",
+    "license": "MIT",
+    "path": "benchmarks/fixture_catalogue.json",
+    "revision": "rco-synthetic-fixtures-v1"
+  },
+  "mode": "offline",
+  "name": "rco-offline-smoke",
+  "policy": {
+    "network": false,
+    "ordering": "canonical"
+  },
+  "schema_version": 1,
+  "seed": 17,
+  "suite": "smoke"
+}
