@@ -374,6 +374,7 @@ def evaluation_from_dict(payload: dict[str, Any]) -> Evaluation:
                 log_tail=step.get("log_tail", ""),
                 timed_out=bool(step.get("timed_out", False)),
                 start_failed=bool(step.get("start_failed", False)),
+                warnings=tuple(step.get("warnings") or ()),
             )
             for step in payload.get("steps", ())
         ),

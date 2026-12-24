@@ -326,3 +326,110 @@ def test_git_plumbing_ignores_host_global_config(tmp_path, monkeypatch):
     snapshot = git_ops.snapshot_local(repo.path)
     assert snapshot.canonical_ids == ("1", "2", "3")
     assert not marker.exists()
+
+
+# -- container ownership and cleanup ---------------------------------------------------
+
+
+def _install_fake_engine(monkeypatch, *, timeout: bool, cleanup_rc: int = 0):
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((list(argv), dict(kwargs)))
+        if len(argv) > 1 and argv[1] == "run":
+            if timeout:
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=kwargs.get("timeout"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(
+            argv, cleanup_rc, "", "cleanup refused" if cleanup_rc else ""
+        )
+
+    monkeypatch.setattr("rco.verification.backend_available", lambda cfg: True)
+    monkeypatch.setattr("rco.verification.subprocess.run", fake_run)
+    return calls
+
+
+def test_container_name_is_unique_per_run_and_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr("rco.verification.backend_available", lambda cfg: True)
+    worktree = tmp_path / "worktree"
+    first = Verifier(container_config())._container_argv(worktree, 1, "true")
+    second = Verifier(container_config())._container_argv(worktree, 1, "true")
+    first_name = first[first.index("--name") + 1]
+    second_name = second[second.index("--name") + 1]
+    assert first_name != second_name
+    assert first_name.startswith("rco-")
+    assert len(first_name) <= 63
+
+    cfg = RunConfig.model_validate(
+        {
+            "verification": {
+                "backend": "container",
+                "image": "python:3.12-slim",
+                "image_digest": "sha256:" + "a" * 64,
+                "setup": ["true"],
+                "test": ["true"],
+            }
+        }
+    )
+    # Drive both gates at index 1 so category is what keeps them distinct.
+    verifier = Verifier(cfg)
+    seen: list[str] = []
+
+    def fake_run(argv, **kwargs):
+        if len(argv) > 1 and argv[1] == "run":
+            seen.append(argv[argv.index("--name") + 1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr("rco.verification.subprocess.run", fake_run)
+    assert verifier.verify(tmp_path / "wt").outcome is Outcome.PASS
+    assert len(seen) == 2
+    assert seen[0] != seen[1]
+
+
+def test_timed_out_container_cleanup_targets_only_owned_name(tmp_path, monkeypatch):
+    calls = _install_fake_engine(monkeypatch, timeout=True)
+    result = Verifier(container_config()).verify(tmp_path)
+    assert result.outcome is Outcome.TIMEOUT
+    run_argv = calls[0][0]
+    owned = run_argv[run_argv.index("--name") + 1]
+    cleanup = calls[1:]
+    assert cleanup, "timeout must trigger cleanup"
+    actions = set()
+    for argv, kwargs in cleanup:
+        actions.add(argv[1])
+        assert argv[-1] == owned, "cleanup must target only the container this run created"
+        assert [arg for arg in argv if arg.startswith("rco-")] == [owned]
+        assert kwargs.get("timeout") is not None
+        assert kwargs["timeout"] <= 10
+    assert {"stop", "rm"} <= actions
+
+
+def test_cleanup_failure_is_surfaced_without_overwriting_timeout(tmp_path, monkeypatch):
+    calls = _install_fake_engine(monkeypatch, timeout=True, cleanup_rc=1)
+    result = Verifier(container_config()).verify(tmp_path)
+    assert result.outcome is Outcome.TIMEOUT
+    assert len(calls) > 1
+    step = result.steps[0]
+    assert step.timed_out is True
+    assert step.warnings
+    assert any("cleanup" in warning for warning in step.warnings)
+    assert "cleanup warning" in step.log_tail
+    assert "cleanup warning" in result.detail
+
+
+def test_exception_cleans_up_owned_container_and_propagates(tmp_path, monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if len(argv) > 1 and argv[1] == "run":
+            raise RuntimeError("cancelled by caller")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr("rco.verification.backend_available", lambda cfg: True)
+    monkeypatch.setattr("rco.verification.subprocess.run", fake_run)
+    with pytest.raises(RuntimeError, match="cancelled by caller"):
+        Verifier(container_config()).verify(tmp_path)
+    owned = calls[0][calls[0].index("--name") + 1]
+    assert len(calls) > 1
+    assert all(owned in argv for argv in calls[1:])

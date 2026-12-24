@@ -13,7 +13,9 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +29,10 @@ from rco.config import (
 from rco.models import Outcome, StepResult
 
 LOG_TAIL_CHARS = 4000
+
+#: Bounded helper timeouts: cleanup must never hang or mask the original step outcome.
+CLEANUP_TIMEOUT_SECONDS = 10
+STOP_GRACE_SECONDS = 1
 
 #: Engine environment allowlist. The container engine process is trusted infrastructure, but it
 #: still has no reason to see provider tokens or agent sockets; it needs its binary path and,
@@ -228,8 +234,28 @@ def ambiguous_exit(code: int, backend: str) -> tuple[Outcome, str] | None:
     return None
 
 
-def _container_name(worktree: Path, sequence: int) -> str:
-    return f"rco-{worktree.name}-{sequence}".replace("/", "-")[:63]
+def _container_name(
+    worktree: Path, sequence: int, *, namespace: str = "", category: str = "gate"
+) -> str:
+    rest = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"{worktree.name}-{category}-{sequence}")
+    prefix = f"rco-{namespace}-" if namespace else "rco-"
+    return (prefix + rest)[:63]
+
+
+def _container_is_absent(completed: subprocess.CompletedProcess[str]) -> bool:
+    text = f"{completed.stdout or ''}\n{completed.stderr or ''}".lower()
+    return any(marker in text for marker in ("no such container", "no such object", "not found"))
+
+
+def _container_is_not_running(completed: subprocess.CompletedProcess[str]) -> bool:
+    text = f"{completed.stdout or ''}\n{completed.stderr or ''}".lower()
+    return "is not running" in text
+
+
+def _with_cleanup_warnings(text: str, warnings: tuple[str, ...]) -> str:
+    if not warnings:
+        return text
+    return text + "\ncleanup warning: " + "; ".join(warnings)
 
 
 def _container_user() -> str:
@@ -260,6 +286,100 @@ class Verifier:
         if self.verification.backend.value == "container" and not self.verification.image:
             raise BackendUnavailable("container backend requires verification.image")
         self._resolved_image: str | None = None
+        #: A fresh identity per verifier/run, combined with the worktree (candidate/attempt) and
+        #: gate below so a container name is unique and ownership is unambiguous.
+        self._container_namespace = uuid.uuid4().hex[:8]
+        self._container_serial = 0
+        self._container_lock = threading.Lock()
+        self._owned_containers: set[str] = set()
+
+    def _next_container_name(self, worktree: Path, category: str, index: int) -> str:
+        with self._container_lock:
+            self._container_serial += 1
+            namespace = f"{self._container_namespace}-{self._container_serial}"
+            name = _container_name(worktree, index, namespace=namespace, category=category)
+            self._owned_containers.add(name)
+        return name
+
+    def _engine_cleanup_command(
+        self, argv: list[str]
+    ) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+        try:
+            completed = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                env=_engine_env(),
+                timeout=CLEANUP_TIMEOUT_SECONDS,
+                check=False,
+            )
+            return completed, None
+        except subprocess.TimeoutExpired:
+            return None, f"timed out after {CLEANUP_TIMEOUT_SECONDS}s"
+        except Exception as exc:
+            return None, str(exc)
+
+    def _cleanup_container(self, engine: str, name: str) -> tuple[str, ...]:
+        """Stop, kill if needed, and remove only ``name`` with bounded timeouts.
+
+        Returns observable warnings instead of raising, so cleanup can never replace the
+        original step outcome or exception. Absence/already-stopped is not a failure.
+        """
+        warnings: list[str] = []
+
+        def failure(action: str, completed: subprocess.CompletedProcess[str]) -> str:
+            detail = _tail(completed.stderr or completed.stdout or "")
+            suffix = f": {detail}" if detail else ""
+            return (
+                f"cleanup {action} for owned container {name} "
+                f"exited {completed.returncode}{suffix}"
+            )
+
+        stop_completed, stop_error = self._engine_cleanup_command(
+            [engine, "stop", "--time", str(STOP_GRACE_SECONDS), name]
+        )
+        absent = False
+        stop_ok = False
+        if stop_error is not None:
+            warnings.append(f"cleanup stop for owned container {name} failed: {stop_error}")
+        elif stop_completed is not None:
+            if stop_completed.returncode == 0:
+                stop_ok = True
+            elif _container_is_absent(stop_completed):
+                absent = True
+            elif _container_is_not_running(stop_completed):
+                stop_ok = True
+            else:
+                warnings.append(failure("stop", stop_completed))
+
+        if not absent:
+            if not stop_ok:
+                kill_completed, kill_error = self._engine_cleanup_command([engine, "kill", name])
+                if kill_error is not None:
+                    warnings.append(
+                        f"cleanup kill for owned container {name} failed: {kill_error}"
+                    )
+                elif (
+                    kill_completed is not None
+                    and kill_completed.returncode != 0
+                    and not _container_is_absent(kill_completed)
+                    and not _container_is_not_running(kill_completed)
+                ):
+                    warnings.append(failure("kill", kill_completed))
+
+            rm_completed, rm_error = self._engine_cleanup_command(
+                [engine, "rm", "--force", name]
+            )
+            if rm_error is not None:
+                warnings.append(f"cleanup rm for owned container {name} failed: {rm_error}")
+            elif (
+                rm_completed is not None
+                and rm_completed.returncode != 0
+                and not _container_is_absent(rm_completed)
+            ):
+                warnings.append(failure("rm", rm_completed))
+
+        return tuple(self._redact(warning) for warning in warnings)
 
     @property
     def resolved_image(self) -> str:
@@ -326,9 +446,10 @@ class Verifier:
                     return GateResult(
                         outcome=Outcome.TIMEOUT,
                         steps=tuple(steps),
-                        detail=(
+                        detail=_with_cleanup_warnings(
                             f"{category} step {index} exceeded "
-                            f"{self.verification.timeout_seconds}s"
+                            f"{self.verification.timeout_seconds}s",
+                            step.warnings,
                         ),
                         duration_ms=int((time.monotonic() - started) * 1000),
                     )
@@ -336,7 +457,9 @@ class Verifier:
                     return GateResult(
                         outcome=Outcome.INFRASTRUCTURE_FAILURE,
                         steps=tuple(steps),
-                        detail=f"{category} step {index} could not start",
+                        detail=_with_cleanup_warnings(
+                            f"{category} step {index} could not start", step.warnings
+                        ),
                         duration_ms=int((time.monotonic() - started) * 1000),
                     )
                 if step.signalled:
@@ -471,7 +594,15 @@ class Verifier:
             ),
         )
 
-    def _container_argv(self, worktree: Path, index: int, command: str) -> list[str]:
+    def _container_argv(
+        self,
+        worktree: Path,
+        index: int,
+        command: str,
+        *,
+        category: str = "gate",
+        container_name: str | None = None,
+    ) -> list[str]:
         engine = shutil.which("docker") or shutil.which("podman") or "docker"
         resources = self.config.resources
         # Building the argv is pure formatting and must not require an engine; execution
@@ -485,7 +616,10 @@ class Verifier:
             "run",
             "--rm",
             "--name",
-            _container_name(worktree, index),
+            container_name
+            or _container_name(
+                worktree, index, namespace=self._container_namespace, category=category
+            ),
             "--workdir",
             "/workspace",
             "--volume",
@@ -520,7 +654,15 @@ class Verifier:
     ) -> StepResult:
         started = time.monotonic()
         _ = self.resolved_image
-        argv = self._container_argv(worktree, index, command)
+        engine = shutil.which("docker") or shutil.which("podman") or "docker"
+        container_name = self._next_container_name(worktree, category, index)
+        argv = self._container_argv(
+            worktree,
+            index,
+            command,
+            category=category,
+            container_name=container_name,
+        )
         try:
             completed = subprocess.run(
                 argv,
@@ -532,25 +674,34 @@ class Verifier:
                 check=False,
             )
         except subprocess.TimeoutExpired:
+            warnings = self._cleanup_container(engine, container_name)
             return StepResult(
                 name=f"{category}-{index}",
                 category=category,
                 command=command,
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                log_tail="container execution timed out",
+                log_tail=_with_cleanup_warnings("container execution timed out", warnings),
                 timed_out=True,
+                warnings=warnings,
             )
         except OSError as exc:
+            warnings = self._cleanup_container(engine, container_name)
             return StepResult(
                 name=f"{category}-{index}",
                 category=category,
                 command=command,
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                log_tail=str(exc),
+                log_tail=_with_cleanup_warnings(str(exc), warnings),
                 start_failed=True,
+                warnings=warnings,
             )
+        except BaseException:
+            # Cancellation and any other exception: remove only the container this run owns,
+            # then let the original exception propagate unchanged.
+            self._cleanup_container(engine, container_name)
+            raise
         if completed.returncode != 0 and _actionable_stderr("container", completed.stderr):
             return StepResult(
                 name=f"{category}-{index}",
