@@ -157,7 +157,9 @@ and weight, not by file count. The graph is heuristic: it proposes orders and fe
 
 **Determinism.** Candidate generation is seeded; evaluation batches are level-synchronous and
 results are consumed in submission order, so worker completion order cannot change a decision.
-Parallelism exists only inside `parallel_prefetch`.
+Parallelism is confined to bounded evaluation batches (beam levels and exact-mode sweeps) at
+deterministic barriers; duplicate order keys are single-flighted and budget is reserved before
+submission, so the batched path matches the synchronous one.
 
 **Exact mode** is the independent reference implementation: full enumeration over
 `2**K` subsets, cardinality descending, guarded by `optimization.exhaustive_limit`. It is used
@@ -312,10 +314,10 @@ contains a freshly verified candidate.
    resource limits are applied, but this is not a hardened hostile-code boundary.
 7. **No benchmark adapters yet.** BulkPR-Bench, MCon4J and AST-Merging are milestone 3.
 8. **Wall-clock deadlines can cost reproducibility.** They are reported, not hidden.
-9. **Parallelism is limited to search batches.** In adaptive mode candidates are evaluated one
-   at a time because each result can change the next proposal, so `workers` mainly helps exact
-   mode and the fresh-verification step. The demo's permutation runs are the slowest for this
-   reason. The deterministic-scheduler half of M2 is still open.
+9. **Parallelism is limited to independent evaluation batches.** Beam levels and exact-mode
+   sweeps submit capped batches of independent proposals, but the adaptive stage loop still
+   evaluates one candidate at a time because each result can change the next proposal. The demo's
+   permutation runs are the slowest for this reason.
 10. **`resume` continues a search; it does not restart one.** A budget-exhausted adaptive run
     persists its search progress (evaluations spent, phase, bounds, and the observation list) and
     `resume` replays the recorded observations instead of paying for them again. Progress is

@@ -37,6 +37,8 @@ from rco.solver import (
 Evaluator = Callable[[tuple[str, ...]], Evaluation]
 #: Deterministic batch form: results come back in submission order, never completion order.
 BatchEvaluatorFn = Callable[[list[tuple[str, ...]]], list[Evaluation]]
+#: Bound on one parallel submission; combinatorial levels are chunked, never sent whole.
+DEFAULT_BATCH_SIZE = 4
 
 
 @dataclass(slots=True)
@@ -958,6 +960,105 @@ def _baseline_orders(
 # --------------------------------------------------------------------------------------
 
 
+def _align_batch_outcomes(
+    requested: Sequence[tuple[str, ...]], outcomes: Sequence[Evaluation]
+) -> list[Evaluation]:
+    """Return batch results in submission order, rejecting substituted candidates.
+
+    The batch contract is submission-ordered, but aligning by candidate identity makes the
+    result independent of worker completion order even when a batch implementation collects
+    futures as they finish. A candidate that was not requested, or one returned twice, is an
+    internal error and raises rather than becoming evidence.
+    """
+    if len(outcomes) != len(requested):
+        raise RuntimeError(
+            f"batch evaluator returned {len(outcomes)} results for {len(requested)} candidates"
+        )
+    aligned = list(outcomes)
+    if all(
+        tuple(item.candidate.ordered_ids) == tuple(order)
+        for item, order in zip(aligned, requested, strict=True)
+    ):
+        return aligned
+    slots: list[Evaluation | None] = [None] * len(requested)
+    by_order = {tuple(order): index for index, order in enumerate(requested)}
+    returned: list[tuple[str, ...]] = []
+    for item in outcomes:
+        ids = tuple(item.candidate.ordered_ids)
+        returned.append(ids)
+        index = by_order.get(ids)
+        if index is None or slots[index] is not None:
+            raise RuntimeError(
+                "evaluator returned a different candidate than requested: "
+                f"requested {list(requested)}, got {returned}"
+            )
+        slots[index] = item
+    if any(slot is None for slot in slots):  # pragma: no cover - length/unique guarantee
+        raise RuntimeError(
+            "evaluator returned a different candidate than requested: "
+            f"requested {list(requested)}, got {returned}"
+        )
+    return [slot for slot in slots if slot is not None]
+
+
+def evaluate_batches(
+    orders: Sequence[tuple[str, ...]],
+    *,
+    evaluate: Evaluator,
+    batch: BatchEvaluatorFn | None,
+    ledger: BudgetLedger,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    result: SearchResult | None = None,
+) -> list[tuple[tuple[str, ...], Evaluation]]:
+    """Evaluate independent orders in bounded, deterministic batches.
+
+    Duplicate order keys are single-flight: an order is reserved, submitted and recorded once,
+    at its first position, however many proposals named it. Budget for a chunk is reserved from
+    ``ledger`` before anything is submitted, so in-flight work can never oversubscribe the
+    budget. Chunks are bounded by ``batch_size`` rather than submitting a whole combinatorial
+    level, and every outcome is recorded and returned in submission order, so worker completion
+    order never reaches a decision. Without a batch evaluator this is the reference serial
+    path.
+    """
+    unique = list(dict.fromkeys(tuple(order) for order in orders))
+    if not unique or ledger.deadline_reached():
+        return []
+    outcomes: list[tuple[tuple[str, ...], Evaluation]] = []
+    if batch is None or batch_size <= 1 or len(unique) == 1:
+        for order in unique:
+            if ledger.exhausted():
+                break
+            outcome = ledger.submit(evaluate, order)
+            if outcome is None:
+                break
+            outcomes.append((order, outcome))
+            if result is not None and outcome.passed:
+                result.note_witness(outcome)
+        return outcomes
+    index = 0
+    while index < len(unique):
+        if ledger.exhausted():
+            break
+        requested = unique[index:index + batch_size]
+        granted = ledger.reserve_batch(len(requested))
+        if granted <= 0:
+            break
+        submitted = requested[:granted]
+        raw = list(batch(submitted))
+        aligned = _align_batch_outcomes(submitted, raw)
+        for order, outcome in zip(submitted, aligned, strict=True):
+            ledger.record(outcome)
+            outcomes.append((order, outcome))
+            if result is not None and outcome.passed:
+                # A level batch may observe several passing candidates before the caller stops
+                # at the first one. Every observed PASS is a final-verification fallback.
+                result.note_witness(outcome)
+        if granted < len(requested):
+            break
+        index += granted
+    return outcomes
+
+
 def parallel_prefetch(
     candidates: Sequence[tuple[str, ...]],
     *,
@@ -966,13 +1067,14 @@ def parallel_prefetch(
     limit: int,
     ledger: BudgetLedger | None = None,
     result: SearchResult | None = None,
+    batch_size: int | None = None,
 ) -> list[Evaluation]:
-    """Evaluate up to ``limit`` candidates, in parallel when a batch evaluator exists.
+    """Evaluate up to ``limit`` candidates, in bounded parallel batches when available.
 
     Results are returned in submission order, so the caller's decisions never depend on which
-    worker finished first. This is the only place concurrency enters the search.
+    worker finished first. Duplicate order keys are evaluated once (single flight).
 
-    ``ledger`` caps the work: a batch larger than the remaining budget is truncated before
+    ``ledger`` caps the work: a chunk larger than the remaining budget is truncated before
     anything is submitted, and with an unprefetched evaluator the deadline is checked before
     every call. A batch that was already submitted is allowed to finish (bounded in-flight
     completion); results returned are the ones that were granted.
@@ -982,36 +1084,15 @@ def parallel_prefetch(
         return []
     if ledger is None:
         ledger = BudgetLedger(sink=result)
-    if ledger.deadline_reached():
-        return []
-    if batch is None or len(selected) == 1:
-        outcomes: list[Evaluation] = []
-        for item in selected:
-            if ledger.exhausted():
-                break
-            outcome = ledger.submit(evaluate, item)
-            if outcome is None:
-                break
-            outcomes.append(outcome)
-            if result is not None and outcome.passed:
-                result.note_witness(outcome)
-        return outcomes
-    granted = ledger.reserve_batch(len(selected))
-    selected = selected[:granted]
-    if not selected:
-        return []
-    outcomes = list(batch(selected))
-    if len(outcomes) != len(selected):
-        raise RuntimeError(
-            f"batch evaluator returned {len(outcomes)} results for {len(selected)} candidates"
-        )
-    for outcome in outcomes:
-        ledger.record(outcome)
-        if result is not None and outcome.passed:
-            # A level batch may observe several passing candidates before the caller stops at
-            # the first one. Every observed PASS is a final-verification fallback.
-            result.note_witness(outcome)
-    return outcomes
+    outcomes = evaluate_batches(
+        selected,
+        evaluate=evaluate,
+        batch=batch,
+        ledger=ledger,
+        batch_size=DEFAULT_BATCH_SIZE if batch_size is None else batch_size,
+        result=result,
+    )
+    return [evaluation for _, evaluation in outcomes]
 
 
 def checked_evaluator(evaluate: Evaluator) -> Evaluator:
@@ -1121,8 +1202,8 @@ def exhaustive_search(
             )
         if not level:
             continue
-        # Level-synchronous: the level is evaluated as one ordered batch, truncated to what the
-        # ledger can still grant. A batch already submitted runs to completion.
+        # Level-synchronous: the level is evaluated in bounded ordered batches, truncated to
+        # what the ledger can still grant. A batch already submitted runs to completion.
         probes = parallel_prefetch(
             level,
             evaluate=evaluate,
@@ -1130,6 +1211,7 @@ def exhaustive_search(
             limit=len(level),
             ledger=ledger,
             result=result,
+            batch_size=config.optimization.workers,
         )
         if len(probes) < len(level):
             # The level was truncated by the budget or the deadline; the unvisited candidates

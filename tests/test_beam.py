@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from rco import git_ops
 from rco.models import Candidate, Evaluation, Outcome, Status
-from rco.optimization import Relations, independent_set_upper_bound
+from rco.optimization import (
+    DEFAULT_BATCH_SIZE,
+    BudgetLedger,
+    Relations,
+    independent_set_upper_bound,
+    parallel_prefetch,
+)
 from rco.search.beam import BeamConfig, beam_search, evidence_aware_heuristic, rank_key
 from tests import fixtures
 
@@ -107,6 +113,97 @@ def test_independent_upper_bound_is_not_touched():
     )
     assert independent_set_upper_bound(ids, relations) == before
     assert not hasattr(result, "upper_bound")
+
+def test_batched_evaluation_matches_serial_trace_and_budget():
+    ids = [str(index) for index in range(1, 7)]
+
+    def outcome_for(order: tuple[str, ...]) -> Outcome:
+        return Outcome.PASS if len(order) == 3 and "2" in order else Outcome.TEST_FAILURE
+
+    serial_calls: list[tuple[str, ...]] = []
+
+    def serial_evaluate(order: tuple[str, ...]) -> Evaluation:
+        serial_calls.append(order)
+        return ev(order, outcome_for(order))
+
+    batched_calls: list[list[tuple[str, ...]]] = []
+
+    def batch(orders):
+        batched_calls.append(list(orders))
+        # Return results out of completion order: the scheduler must still apply them in
+        # stable submission order.
+        results = [ev(order, outcome_for(order)) for order in orders]
+        return list(reversed(results))
+
+    kwargs = dict(
+        ids=ids, enabled=True, initial=("1",), beam_width=2,
+        neighborhood_size=16, seed=7, max_steps=3, budget=40,
+    )
+    serial = beam_search(evaluate=serial_evaluate, **kwargs)
+    batched = beam_search(
+        evaluate=lambda order: ev(order, outcome_for(order)), batch=batch, **kwargs
+    )
+
+    assert batched.trace == serial.trace
+    assert batched.frontier == serial.frontier
+    assert batched.evaluations == serial.evaluations == len(serial_calls)
+    assert batched.selected == serial.selected
+    assert batched.incumbent and serial.incumbent
+    assert batched.incumbent.outcome is serial.incumbent.outcome
+    assert batched_calls, "the batch evaluator must be used when supplied"
+    assert max(len(item) for item in batched_calls) <= DEFAULT_BATCH_SIZE
+    assert len(batched_calls) > 1, "a large expansion is chunked, never submitted whole"
+
+
+def test_batched_beam_reserves_budget_before_submitting():
+    ids = [str(index) for index in range(1, 9)]
+    calls: list[tuple[str, ...]] = []
+    batches: list[list[tuple[str, ...]]] = []
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        calls.append(order)
+        return ev(order, Outcome.TEST_FAILURE)
+
+    def batch(orders):
+        batches.append(list(orders))
+        return [evaluate(order) for order in orders]
+
+    result = beam_search(
+        ids, evaluate=lambda order: ev(order, Outcome.TEST_FAILURE), batch=batch,
+        enabled=True, initial=("1",), beam_width=2, neighborhood_size=16, seed=3,
+        max_steps=4, budget=6,
+    )
+
+    assert result.evaluations == len(calls) == 6
+    assert all(len(item) <= DEFAULT_BATCH_SIZE for item in batches)
+    reserved = 0
+    for item in batches:
+        reserved += len(item)
+        assert reserved <= 6, "in-flight work can never oversubscribe the budget"
+    assert sum(len(item) for item in batches) == 6
+
+
+def test_duplicate_order_keys_are_evaluated_once_single_flight():
+    calls: list[tuple[str, ...]] = []
+    submitted: list[list[tuple[str, ...]]] = []
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        calls.append(order)
+        return ev(order, Outcome.TEST_FAILURE)
+
+    def batch(orders):
+        submitted.append(list(orders))
+        return [evaluate(order) for order in orders]
+
+    orders = [("1", "2"), ("1", "2"), ("2", "1"), ("1", "2")]
+    ledger = BudgetLedger(limit=10)
+    outcomes = parallel_prefetch(
+        orders, evaluate=evaluate, batch=batch, limit=len(orders), ledger=ledger
+    )
+    assert calls == [("1", "2"), ("2", "1")]
+    assert submitted == [[("1", "2"), ("2", "1")]]
+    assert len(outcomes) == ledger.logical == 2
+
 
 def test_beam_over_real_git_snapshot_reaches_a_verified_incumbent(tmp_path):
     repo = fixtures.build_all_compatible(tmp_path / "repo")

@@ -261,6 +261,41 @@ def test_a_batch_larger_than_the_remaining_budget_submits_only_the_slots_left():
     assert result.upper_bound == 6
 
 
+def test_exact_level_is_submitted_in_capped_batches_not_whole():
+    snapshot = snapshot_of(["1", "2", "3", "4", "5", "6"])
+    serial_oracle = Oracle()
+    serial = exhaustive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=exact(100, workers=2),
+        evaluate=serial_oracle,
+        relations=Relations(),
+    )
+    oracle = Oracle()
+    submitted: list[list[tuple[str, ...]]] = []
+
+    def batch(orders):
+        submitted.append(list(orders))
+        return [oracle(order) for order in orders]
+
+    result = exhaustive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=exact(100, workers=2),
+        evaluate=oracle,
+        relations=Relations(),
+        batch=batch,
+    )
+
+    assert result.status is serial.status
+    assert result.evaluations == serial.evaluations == len(oracle.calls)
+    assert result.lower_bound == serial.lower_bound
+    assert result.upper_bound == serial.upper_bound
+    assert len(submitted) > 1
+    assert all(len(item) <= 2 for item in submitted)
+    assert any(len(item) == 2 for item in submitted)
+
+
 # -- interruption is not failure --------------------------------------------------------
 
 

@@ -400,11 +400,16 @@ class BatchEvaluator:
         return self.inner(candidate)
 
     def map(self, candidates: list[tuple[str, ...]]) -> list[Evaluation]:
-        if self.workers == 1 or len(candidates) <= 1:
-            return [self.inner(item) for item in candidates]
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            futures = [pool.submit(self.inner, item) for item in candidates]
-            return [future.result() for future in futures]
+        # Single-flight: an order key appears at most once in flight, however many submitted
+        # candidates named it, and every occurrence still receives that order's result.
+        unique = list(dict.fromkeys(candidates))
+        if self.workers == 1 or len(unique) <= 1:
+            evaluated = {item: self.inner(item) for item in unique}
+        else:
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                futures = {item: pool.submit(self.inner, item) for item in unique}
+                evaluated = {item: future.result() for item, future in futures.items()}
+        return [evaluated[item] for item in candidates]
 
 
 def verify_base(
