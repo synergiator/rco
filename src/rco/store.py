@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -107,11 +109,29 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        # Autocommit mode: every write is framed explicitly by ``_write``.
+        self._conn = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        with self._lock, self._conn:
+        self._conn.isolation_level = None
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(SCHEMA)
+        with self._write():
             self._migrate()
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        """Serialise and frame one logical write as an explicit transaction."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def _migrate(self) -> None:
         """Bring an existing database up to the current evidence schema.
@@ -133,7 +153,7 @@ class Store:
     # -- snapshots --------------------------------------------------------------------
 
     def save_snapshot(self, snapshot: Snapshot) -> None:
-        with self._lock, self._conn:
+        with self._write():
             self._conn.execute(
                 "INSERT OR REPLACE INTO snapshots "
                 "(snapshot_digest, repo_identity, base_sha, payload, created_at) "
@@ -184,7 +204,7 @@ class Store:
         """
         from rco.config import EVIDENCE_SCHEMA_VERSION
 
-        with self._lock, self._conn:
+        with self._write():
             if self._is_quarantined(cache):
                 return False
             self._conn.execute(
@@ -229,7 +249,7 @@ class Store:
         contradictory recheck is unresolved evidence, so quarantining never becomes a proven
         failure of the candidate.
         """
-        with self._lock, self._conn:
+        with self._write():
             self._conn.execute(
                 "INSERT OR REPLACE INTO quarantine (cache_key, snapshot_digest, candidate_key, "
                 "observed_outcome, reason, payload, created_at) "
@@ -263,7 +283,7 @@ class Store:
         }
 
     def clear_quarantine(self, cache: str) -> None:
-        with self._lock, self._conn:
+        with self._write():
             self._conn.execute("DELETE FROM quarantine WHERE cache_key = ?", (cache,))
 
     def count_evaluations(self, snapshot_digest: str) -> int:
@@ -279,7 +299,7 @@ class Store:
     def save_run(
         self, run_id: str, snapshot_digest: str, config_digest: str, status: str, payload: dict
     ) -> None:
-        with self._lock, self._conn:
+        with self._write():
             self._conn.execute(
                 "INSERT OR REPLACE INTO runs "
                 "(run_id, snapshot_digest, config_digest, status, payload, created_at) "
@@ -299,7 +319,7 @@ class Store:
         self, run_id: str, snapshot_digest: str, config_digest: str, phase: str, payload: dict
     ) -> None:
         """Record where the search stopped, so a resume can continue instead of restarting."""
-        with self._lock, self._conn:
+        with self._write():
             self._conn.execute(
                 "INSERT OR REPLACE INTO search_progress "
                 "(run_id, snapshot_digest, config_digest, phase, payload, updated_at) "
@@ -339,7 +359,7 @@ class Store:
         return payload
 
     def clear_checkpoint(self, run_id: str) -> None:
-        with self._lock, self._conn:
+        with self._write():
             self._conn.execute("DELETE FROM search_progress WHERE run_id = ?", (run_id,))
 
     def close(self) -> None:
