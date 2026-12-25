@@ -6,6 +6,7 @@ import fcntl
 import shutil
 import subprocess
 import time
+from asyncio import CancelledError
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -121,18 +122,21 @@ def _evaluate_attempt(
                 attempt=attempt,
                 discriminator=f"{','.join(candidate) or 'base'}-step{state.step}",
             )
-            if prefix_worktree.exists():
-                git_ops.remove_worktree(repo, prefix_worktree)
-            git_ops.create_worktree(repo, str(state.commit), prefix_worktree)
             try:
-                gate = verifier.verify(prefix_worktree)
-            except (TimeoutError, subprocess.TimeoutExpired) as exc:
-                return Evaluation(
-                    candidate=Candidate(candidate), outcome=Outcome.INFRASTRUCTURE_FAILURE,
-                    duration_ms=0, attempt=attempt, merge_states=merge_states,
-                    detail=f"verification was interrupted at prefix {tuple(prefix_ids)}: {exc}",
-                    failed_prefix=tuple(prefix_ids), failed_prefix_step=state.step,
-                )
+                if prefix_worktree.exists():
+                    git_ops.remove_worktree(repo, prefix_worktree)
+                git_ops.create_worktree(repo, str(state.commit), prefix_worktree)
+                try:
+                    gate = verifier.verify(prefix_worktree)
+                except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                    return Evaluation(
+                        candidate=Candidate(candidate), outcome=Outcome.INFRASTRUCTURE_FAILURE,
+                        duration_ms=0, attempt=attempt, merge_states=merge_states,
+                        detail=(
+                            f"verification was interrupted at prefix {tuple(prefix_ids)}: {exc}"
+                        ),
+                        failed_prefix=tuple(prefix_ids), failed_prefix_step=state.step,
+                    )
             finally:
                 git_ops.remove_worktree(repo, prefix_worktree)
             if stats is not None:
@@ -224,10 +228,10 @@ def evaluate_candidate(
             attempt=attempt,
             discriminator=candidate_discriminator,
         )
-        if worktree.exists():
-            git_ops.remove_worktree(repo, worktree)
-        git_ops.create_worktree(repo, snapshot.base_sha, worktree)
         try:
+            if worktree.exists():
+                git_ops.remove_worktree(repo, worktree)
+            git_ops.create_worktree(repo, snapshot.base_sha, worktree)
             current = _evaluate_attempt(
                 candidate=order,
                 worktree=worktree,
@@ -241,7 +245,10 @@ def evaluate_candidate(
                 snapshot=snapshot,
                 stats=stats,
             )
-        finally:
+        except BaseException:
+            git_ops.remove_worktree(repo, worktree)
+            raise
+        else:
             if not keep:
                 git_ops.remove_worktree(repo, worktree)
         if current.outcome is Outcome.PASS and not (current.result_sha and current.tree_sha):
@@ -400,12 +407,29 @@ class BatchEvaluator:
         # Single-flight: an order key appears at most once in flight, however many submitted
         # candidates named it, and every occurrence still receives that order's result.
         unique = list(dict.fromkeys(candidates))
-        if self.workers == 1 or len(unique) <= 1:
-            evaluated = {item: self.inner(item) for item in unique}
-        else:
-            with ThreadPoolExecutor(max_workers=self.workers) as pool:
-                futures = {item: pool.submit(self.inner, item) for item in unique}
-                evaluated = {item: future.result() for item, future in futures.items()}
+        if not unique:
+            return []
+        with self.inner._allocator.scope() as scope:
+            try:
+                if self.workers == 1 or len(unique) <= 1:
+                    evaluated = {item: self.inner(item) for item in unique}
+                else:
+                    pool = ThreadPoolExecutor(max_workers=self.workers)
+                    futures: dict = {}
+                    try:
+                        futures = {item: pool.submit(self.inner, item) for item in unique}
+                        evaluated = {
+                            item: future.result() for item, future in futures.items()
+                        }
+                    except BaseException:
+                        for future in futures.values():
+                            future.cancel()
+                        raise
+                    finally:
+                        pool.shutdown(wait=True, cancel_futures=True)
+            except BaseException:
+                self.inner._allocator.cleanup(scope, self.inner.repo)
+                raise
         return [evaluated[item] for item in candidates]
 
 
@@ -957,6 +981,12 @@ def _output_lock(output_dir: Path) -> Iterator[None]:
         yield
 
 
+def _discard_work_root(work_root: Path, config: RunConfig) -> None:
+    """Idempotently remove the run's disposable worktree root unless retention was requested."""
+    if not config.verification.retain_worktree:
+        shutil.rmtree(work_root, ignore_errors=True)
+
+
 def _snapshot_objects_available(snapshot: Snapshot) -> bool:
     repo = Path(snapshot.repo_path)
     return repo.is_dir() and all(
@@ -1057,7 +1087,12 @@ def _run_optimize_impl(
         )
     except BackendUnavailable as exc:
         store.close()
+        _discard_work_root(work_root, config)
         raise RunError(str(exc)) from exc
+    except BaseException:
+        store.close()
+        _discard_work_root(work_root, config)
+        raise
 
     if base_evaluation.outcome is not Outcome.PASS:
         report = build_report(
@@ -1156,8 +1191,9 @@ def _run_optimize_impl(
     except BaseException as exc:
         if isinstance(exc, CheckpointError):
             store.close()
+            _discard_work_root(work_root, config)
             raise
-        cancelled = isinstance(exc, (KeyboardInterrupt, SystemExit))
+        cancelled = isinstance(exc, (KeyboardInterrupt, SystemExit, CancelledError))
         progress.stop_reason = "cancelled" if cancelled else "interrupted"
         pending = next(
             (e for e in reversed(progress.journal) if e.get("status") == "pending"), None)
@@ -1165,6 +1201,7 @@ def _run_optimize_impl(
                                next_order=pending.get("order") if pending else None)
         persist_progress()
         store.close()
+        _discard_work_root(work_root, config)
         raise
 
     # Fresh, cache-independent verification of the ranked shortlist, within its own budget.
@@ -1362,8 +1399,7 @@ def _run_optimize_impl(
         report,
     )
     store.close()
-    if not config.verification.retain_worktree:
-        shutil.rmtree(work_root, ignore_errors=True)
+    _discard_work_root(work_root, config)
     _write_report_files(report, output_dir)
     return report, result
 

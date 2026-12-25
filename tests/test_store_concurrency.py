@@ -5,6 +5,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from rco.models import Candidate, Evaluation, Outcome
 from rco.store import Store
 
@@ -97,5 +99,58 @@ def test_parallel_writes_through_separate_connections_leave_complete_records(
     try:
         assert reopened.count_evaluations(SNAPSHOT_DIGEST) == THREADS * WRITES_PER_THREAD
         _assert_complete(reopened)
+    finally:
+        reopened.close()
+
+
+class _InterruptingConnection:
+    """Raise once on COMMIT, after the INSERT has executed inside the transaction."""
+
+    def __init__(self, inner, interrupt: BaseException) -> None:
+        self.inner = inner
+        self.interrupt = interrupt
+
+    def execute(self, sql, *args, **kwargs):
+        if sql.strip().upper().startswith("COMMIT") and self.interrupt is not None:
+            exc, self.interrupt = self.interrupt, None
+            raise exc
+        return self.inner.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [RuntimeError("write failed"), KeyboardInterrupt()],
+    ids=["failure", "cancelled"],
+)
+def test_interrupted_store_write_leaves_no_partial_row(tmp_path: Path, interrupt) -> None:
+    path = tmp_path / "state.sqlite3"
+    with Store(path) as store:
+        seeded = _evaluation(0)
+        assert store.put_evaluation("seeded", SNAPSHOT_DIGEST, seeded) is True
+
+        original = store._conn
+        store._conn = _InterruptingConnection(original, interrupt)
+        try:
+            with pytest.raises(type(interrupt)):
+                store.put_evaluation("interrupted", SNAPSHOT_DIGEST, _evaluation(1))
+        finally:
+            store._conn = original
+
+        assert store.get_evaluation("interrupted") is None
+        unchanged = store.get_evaluation("seeded")
+        assert unchanged is not None
+        assert unchanged.candidate.ordered_ids == ("pr-0",)
+        assert unchanged.duration_ms == 0
+        assert unchanged.detail == "detail-0"
+        assert store.count_evaluations(SNAPSHOT_DIGEST) == 1
+        assert original.in_transaction is False
+
+    reopened = Store(path)
+    try:
+        assert reopened.get_evaluation("interrupted") is None
+        assert reopened.count_evaluations(SNAPSHOT_DIGEST) == 1
     finally:
         reopened.close()
