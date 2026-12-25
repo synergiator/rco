@@ -25,12 +25,13 @@ from rco.models import (
     Candidate,
     Evaluation,
     Outcome,
+    PrefixEvidence,
     Snapshot,
     Status,
     utc_now,
 )
 from rco.optimization import Relations, SearchProgress, SearchResult, search
-from rco.store import Store, cache_key, run_key
+from rco.store import Store, cache_key, prefix_evidence_key, run_key
 from rco.verification import BackendUnavailable, Verifier, untrusted_local_refusal
 
 #: Report schema version. Version 2 separates base verification, the historical search verdict,
@@ -227,9 +228,35 @@ def _evaluate_attempt(
     # The final state is verified once, below, on the candidate's own worktree.
     if config.verification.policy is VerificationPolicy.INCREMENTAL:
         prefix_ids: list[str] = []
+        evidence_identity = config.evidence_identity()
+        prefix_evidence_enabled = (
+            prefix_store is not None
+            and reuse_prefixes
+            and config.backend_pinned_image()
+        )
+        snapshot_digest = snapshot.snapshot_digest()
+        version = snapshot.git_version or git_ops.git_version(repo)
         for state in integration.states[:-1]:
             prefix_ids.append(str(state.pr_id))
+            prefix_heads = tuple(head for _, head in order_pairs[: len(prefix_ids)])
+            prefix_key = git_ops.prefix_key(
+                snapshot_digest,
+                prefix_heads,
+                base_sha=snapshot.base_sha,
+                git_version=version,
+                integration_semantics=git_ops.DEFAULT_INTEGRATION_SEMANTICS,
+            )
+            evidence_key = prefix_evidence_key(
+                snapshot_digest=snapshot_digest,
+                ordered_ids=prefix_ids,
+                evidence_identity=evidence_identity,
+                prefix_key=prefix_key,
+                tree=state.tree,
+                attempt=attempt,
+            )
             if not state.commit:
+                if prefix_store is not None and reuse_prefixes:
+                    prefix_store.invalidate_prefix_evidence(prefix_key)
                 return Evaluation(
                     candidate=Candidate(candidate),
                     outcome=Outcome.INFRASTRUCTURE_FAILURE,
@@ -245,6 +272,18 @@ def _evaluate_attempt(
                     failed_prefix=tuple(prefix_ids),
                     failed_prefix_step=state.step,
                 )
+            cached = None
+            if prefix_evidence_enabled:
+                cached = prefix_store.get_prefix_evidence(
+                    evidence_key,
+                    prefix_key=prefix_key,
+                    tree=state.tree,
+                    repo=repo,
+                )
+            if cached is not None and cached.outcome is Outcome.PASS:
+                continue
+            if cached is not None:
+                prefix_store.invalidate_prefix_evidence(prefix_key)
             prefix_worktree = allocator.allocate(
                 "prefix",
                 worker_id=worker_id,
@@ -271,6 +310,8 @@ def _evaluate_attempt(
             if stats is not None:
                 stats.record_test_executions(len(gate.steps))
             if gate.outcome is not Outcome.PASS:
+                if prefix_store is not None and reuse_prefixes:
+                    prefix_store.invalidate_prefix_evidence(prefix_key)
                 # The candidate stays the requested order; the failing prefix is separate
                 # evidence with its own tree, so nothing downstream thinks (1,2) was asked
                 # about when (1,2,3) was.
@@ -289,6 +330,23 @@ def _evaluate_attempt(
                     ),
                     failed_prefix=tuple(prefix_ids),
                     failed_prefix_step=state.step,
+                )
+            if prefix_evidence_enabled:
+                prefix_store.save_prefix_evidence(
+                    PrefixEvidence(
+                        key=evidence_key,
+                        prefix_key=prefix_key,
+                        snapshot_digest=snapshot_digest,
+                        commit=state.commit,
+                        tree=state.tree,
+                        ordered_ids=tuple(prefix_ids),
+                        outcome=gate.outcome,
+                        steps=gate.steps,
+                        detail=gate.detail,
+                        duration_ms=gate.duration_ms,
+                        repo_path=str(repo.resolve()),
+                    ),
+                    repo,
                 )
 
     try:
