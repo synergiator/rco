@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import shutil
 import subprocess
+import threading
 import time
 from asyncio import CancelledError
 from collections.abc import Iterator, Sequence
@@ -37,11 +38,45 @@ REPORT_SCHEMA_VERSION = 2
 
 @dataclass(slots=True)
 class EvaluatorStats:
-    evaluations: int = 0
+    logical_evaluations: int = 0
+    physical_calls: int = 0
     cache_hits: int = 0
     test_executions: int = 0
     git_merges: int = 0
     durations_ms: list[int] = field(default_factory=list)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
+
+    @property
+    def evaluations(self) -> int:
+        return self.physical_calls
+
+    @property
+    def physical_evaluations(self) -> int:
+        return self.physical_calls
+
+    def record_logical(self, count: int = 1) -> None:
+        with self._lock:
+            self.logical_evaluations += count
+
+    def record_physical(self, count: int = 1, duration_ms: int | None = None) -> None:
+        with self._lock:
+            self.physical_calls += count
+            if duration_ms is not None:
+                self.durations_ms.append(duration_ms)
+
+    def record_cache_hit(self, count: int = 1) -> None:
+        with self._lock:
+            self.cache_hits += count
+
+    def record_test_executions(self, count: int) -> None:
+        with self._lock:
+            self.test_executions += count
+
+    def record_git_merges(self, count: int) -> None:
+        with self._lock:
+            self.git_merges += count
 
 
 def _evaluate_attempt(
@@ -73,7 +108,7 @@ def _evaluate_attempt(
             duration_ms=0, attempt=attempt, detail=f"integration was interrupted: {exc}",
         )
     if stats is not None:
-        stats.git_merges += len(integration.states)
+        stats.record_git_merges(len(integration.states))
     merge_states = tuple(state.to_dict() for state in integration.states)
     if not integration.ok:
         # Only positive conflict evidence makes this MERGE_CONFLICT, which is one of the
@@ -140,7 +175,7 @@ def _evaluate_attempt(
             finally:
                 git_ops.remove_worktree(repo, prefix_worktree)
             if stats is not None:
-                stats.test_executions += len(gate.steps)
+                stats.record_test_executions(len(gate.steps))
             if gate.outcome is not Outcome.PASS:
                 # The candidate stays the requested order; the failing prefix is separate
                 # evidence with its own tree, so nothing downstream thinks (1,2) was asked
@@ -172,7 +207,7 @@ def _evaluate_attempt(
             detail=f"verification was interrupted: {exc}",
         )
     if stats is not None:
-        stats.test_executions += len(gate.steps)
+        stats.record_test_executions(len(gate.steps))
     return Evaluation(
         candidate=Candidate(candidate),
         outcome=gate.outcome,
@@ -352,6 +387,7 @@ class CandidateEvaluator:
     # -- evaluation -------------------------------------------------------------------
 
     def __call__(self, candidate: tuple[str, ...]) -> Evaluation:
+        self.stats.record_logical()
         key = self.key_for(candidate)
         cached = self.store.get_evaluation(key) if self.evidence_reusable else None
         if cached is not None:
@@ -359,17 +395,16 @@ class CandidateEvaluator:
             # loses every field the rebuild does not mention, and a new field would vanish here
             # silently. Only what the wrapper actually changes is overridden.
             replacement = replace(cached, duration_ms=0, from_cache=True)
-            self.stats.cache_hits += 1
+            self.stats.record_cache_hit()
             return replacement
 
-        self.stats.evaluations += 1
         started = time.monotonic()
         evaluation = replace(
             self._evaluate_fresh(candidate),
             duration_ms=int((time.monotonic() - started) * 1000),
             from_cache=False,
         )
-        self.stats.durations_ms.append(evaluation.duration_ms)
+        self.stats.record_physical(duration_ms=evaluation.duration_ms)
         if evaluation.outcome is Outcome.PASS or evaluation.conclusive_failure:
             self.store.put_evaluation(key, self.snapshot_digest, evaluation)
         return evaluation
@@ -409,6 +444,9 @@ class BatchEvaluator:
         unique = list(dict.fromkeys(candidates))
         if not unique:
             return []
+        duplicates = len(candidates) - len(unique)
+        if duplicates:
+            self.inner.stats.record_logical(duplicates)
         with self.inner._allocator.scope() as scope:
             try:
                 if self.workers == 1 or len(unique) <= 1:
@@ -584,6 +622,8 @@ def build_report(
             "candidate_evaluations": result.evaluations,
             # Calls that actually executed the evaluator.
             "physical_evaluations": getattr(evaluator_stats, "evaluations", 0),
+            "logical_evaluations": result.evaluations,
+            "physical_calls": getattr(evaluator_stats, "evaluations", 0),
             "cache_hits": evaluator_stats.cache_hits,
             "replayed": result.replayed,
             "test_executions": evaluator_stats.test_executions,
