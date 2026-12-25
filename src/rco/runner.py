@@ -49,6 +49,8 @@ class EvaluatorStats:
     cache_hits: int = 0
     test_executions: int = 0
     git_merges: int = 0
+    prefix_reuses: int = 0
+    prefix_steps_reused: int = 0
     durations_ms: list[int] = field(default_factory=list)
     peak_concurrency: int = 0
     peak_cpu: float = 0.0
@@ -146,6 +148,13 @@ class EvaluatorStats:
         with self._lock:
             self.git_merges += count
 
+    def record_prefix_reuse(self, steps: int) -> None:
+        if steps <= 0:
+            return
+        with self._lock:
+            self.prefix_reuses += 1
+            self.prefix_steps_reused += steps
+
 
 def _evaluate_attempt(
     *,
@@ -160,23 +169,40 @@ def _evaluate_attempt(
     repo: Path,
     snapshot: Snapshot,
     stats: EvaluatorStats | None,
+    prefix_store: Store | None = None,
+    reuse_prefixes: bool = True,
 ) -> Evaluation:
     """Integrate and verify one attempt of one requested ordered candidate.
 
     The only policy implementation: every attempt starts from the pinned base, integrates the
     full order, and under ``incremental`` verifies every intermediate prefix in order before the
     final state. Under ``final`` only the final state is verified. The outcome classification is
-    shared by search and final verification because both call this function.
+    shared by search and final verification because both call this function. Search may reuse a
+    recorded ordered prefix for merge computation; independent fresh verification disables that
+    shortcut.
     """
     try:
-        integration = git_ops.integrate(repo, worktree, snapshot.base_sha, order_pairs)
+        if prefix_store is not None and reuse_prefixes:
+            integration = git_ops.integrate(
+                repo,
+                worktree,
+                snapshot.base_sha,
+                order_pairs,
+                snapshot_digest=snapshot.snapshot_digest(),
+                prefix_store=prefix_store,
+                reuse_prefix=True,
+                git_version_value=snapshot.git_version or None,
+            )
+        else:
+            integration = git_ops.integrate(repo, worktree, snapshot.base_sha, order_pairs)
     except (git_ops.GitInterrupted, TimeoutError, subprocess.TimeoutExpired) as exc:
         return Evaluation(
             candidate=Candidate(candidate), outcome=Outcome.INFRASTRUCTURE_FAILURE,
             duration_ms=0, attempt=attempt, detail=f"integration was interrupted: {exc}",
         )
     if stats is not None:
-        stats.record_git_merges(len(integration.states))
+        stats.record_git_merges(integration.merge_count)
+        stats.record_prefix_reuse(integration.reused_steps)
     merge_states = tuple(state.to_dict() for state in integration.states)
     if not integration.ok:
         # Only positive conflict evidence makes this MERGE_CONFLICT, which is one of the
@@ -300,6 +326,8 @@ def evaluate_candidate(
     expected_tree: str | None = None,
     keep_worktrees: bool | None = None,
     stats: EvaluatorStats | None = None,
+    prefix_store: Store | None = None,
+    reuse_prefixes: bool = True,
 ) -> Evaluation:
     """The single evaluation pipeline for search and final independent verification.
 
@@ -347,6 +375,8 @@ def evaluate_candidate(
                 repo=repo,
                 snapshot=snapshot,
                 stats=stats,
+                prefix_store=prefix_store,
+                reuse_prefixes=reuse_prefixes,
             )
         except BaseException:
             git_ops.remove_worktree(repo, worktree)
@@ -489,6 +519,8 @@ class CandidateEvaluator:
             order=candidate,
             keep_worktrees=self.keep_worktrees,
             stats=self.stats,
+            prefix_store=self.store,
+            reuse_prefixes=True,
         )
 
 
@@ -782,6 +814,8 @@ def build_report(
             "replayed": result.replayed,
             "test_executions": evaluator_stats.test_executions,
             "git_merges": evaluator_stats.git_merges,
+            "prefix_reuses": getattr(evaluator_stats, "prefix_reuses", 0),
+            "prefix_steps_reused": getattr(evaluator_stats, "prefix_steps_reused", 0),
             "elapsed_seconds": round(elapsed_seconds, 3),
             "worker_cap": config.worker_budget.worker_cap,
             "peak_concurrency": getattr(evaluator_stats, "peak_concurrency", 0),
@@ -1657,6 +1691,7 @@ def _fresh_verification(
         order=order,
         expected_tree=expected_tree,
         stats=stats,
+        reuse_prefixes=False,
     )
 
 

@@ -10,6 +10,8 @@ Investigate `git merge-tree --write-tree`, `git commit-tree`, `git worktree` and
 
 Cache merge results separately from verification where useful. State reuse must preserve semantics, including ancestry and ordered prefix where relevant; tree equality alone is not always sufficient for subsequent Git merges or builds.
 
+For ordered integration, reuse the longest compatible recorded contiguous prefix: check out its recorded commit in the disposable worktree and merge only the remaining suffix. Any missing or unreadable prefix object, incompatible key or dirty worktree falls back to cold integration from the pinned base. Independent fresh verification bypasses all merge-state shortcuts and always integrates from the base. Per-run accounting records executed merge counts and prefix reuse counts so redundant merges remain measurable.
+
 ## Test requirements
 
 Real Git fixture repositories, deterministic commits, conflict handling and cleanup; fork PR ingestion and pagination; immutable replay; duplicate refs; alternate orders; commit/tree identity; no upstream writes. Verify ancestry and content preservation, not merely exit codes.
