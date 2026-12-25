@@ -334,3 +334,71 @@ class Evaluation:
             "failed_prefix_step": self.failed_prefix_step,
             "attempt_outcomes": list(self.attempt_outcomes),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixEvidence:
+    """A cached gate verdict for one exact, immutable ordered-prefix object.
+
+    Verification evidence is not a merge state: the commit and tree are the object the gates ran
+    against, while the key packs the full verification contract and the exact prefix identity.
+    """
+
+    key: str
+    prefix_key: str
+    snapshot_digest: str
+    commit: str
+    tree: str
+    ordered_ids: tuple[str, ...] = ()
+    outcome: Outcome = Outcome.UNRESOLVED
+    steps: tuple[StepResult, ...] = ()
+    detail: str = ""
+    duration_ms: int = 0
+    repo_path: str = ""
+    created_at: str = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "prefix_key": self.prefix_key,
+            "snapshot_digest": self.snapshot_digest,
+            "commit": self.commit,
+            "tree": self.tree,
+            "ordered_ids": list(self.ordered_ids),
+            "outcome": str(self.outcome),
+            "steps": [step.to_dict() for step in self.steps],
+            "detail": self.detail,
+            "duration_ms": self.duration_ms,
+            "repo_path": self.repo_path,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> PrefixEvidence:
+        return cls(
+            key=str(payload["key"]),
+            prefix_key=str(payload["prefix_key"]),
+            snapshot_digest=str(payload.get("snapshot_digest", "")),
+            commit=str(payload.get("commit", "")),
+            tree=str(payload.get("tree", "")),
+            ordered_ids=tuple(payload.get("ordered_ids", ())),
+            outcome=Outcome(payload["outcome"]),
+            steps=tuple(
+                StepResult(
+                    name=step["name"],
+                    category=step["category"],
+                    command=step["command"],
+                    exit_code=step.get("exit_code"),
+                    duration_ms=step.get("duration_ms", 0),
+                    log_tail=step.get("log_tail", ""),
+                    timed_out=bool(step.get("timed_out", False)),
+                    start_failed=bool(step.get("start_failed", False)),
+                    warnings=tuple(step.get("warnings") or ()),
+                )
+                for step in payload.get("steps", ())
+            ),
+            detail=str(payload.get("detail", "")),
+            duration_ms=int(payload.get("duration_ms", 0)),
+            repo_path=str(payload.get("repo_path", "")),
+            created_at=str(payload.get("created_at", utc_now())),
+        )

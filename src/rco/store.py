@@ -10,14 +10,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from rco.git_ops import GitError, commit_exists, export_prefix_ref, tree_exists
-from rco.models import Evaluation, PrefixState, Snapshot, digest
+from rco.git_ops import GitError, commit_exists, export_prefix_ref, run_git, tree_exists
+from rco.models import Evaluation, PrefixEvidence, PrefixState, Snapshot, digest
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -86,6 +86,18 @@ CREATE TABLE IF NOT EXISTS prefix_states (
 );
 
 CREATE INDEX IF NOT EXISTS prefix_states_snapshot ON prefix_states(snapshot_digest);
+
+CREATE TABLE IF NOT EXISTS prefix_evidence (
+    cache_key                TEXT PRIMARY KEY,
+    prefix_key               TEXT NOT NULL,
+    snapshot_digest          TEXT NOT NULL,
+    evidence_schema_version  INTEGER NOT NULL,
+    payload                  TEXT NOT NULL,
+    created_at               TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS prefix_evidence_snapshot ON prefix_evidence(snapshot_digest);
+CREATE INDEX IF NOT EXISTS prefix_evidence_prefix ON prefix_evidence(prefix_key);
 """
 
 
@@ -116,6 +128,31 @@ def cache_key(
             "environment": environment_digest,
         }
     )
+
+
+def prefix_evidence_key(
+    *, snapshot_digest: str, ordered_ids: Sequence[str],
+    evidence_identity: Mapping[str, Any], prefix_key: str, tree: str,
+    attempt: int | None = None,
+) -> str:
+    """Identity of one prefix gate verdict: full contract plus exact prefix key/tree."""
+    return digest({
+        "kind": "prefix-verification-evidence",
+        "schema": 1,
+        "snapshot_digest": snapshot_digest,
+        "ordered_ids": list(ordered_ids),
+        "prefix_key": prefix_key,
+        "tree": tree,
+        "attempt": attempt,
+        "evidence_identity": dict(evidence_identity),
+    })
+
+
+def _prefix_object_valid(repo_path: str, commit: str, tree: str) -> bool:
+    if not (commit_exists(repo_path, commit) and tree_exists(repo_path, tree)):
+        return False
+    resolved = run_git(["rev-parse", f"{commit}^{{tree}}"], repo_path, check=False)
+    return resolved.returncode == 0 and resolved.stdout.strip() == tree
 
 
 class Store:
@@ -432,12 +469,16 @@ class Store:
                     "AND tree_sha = ?",
                     (key, state.commit, state.tree),
                 )
+                self._conn.execute(
+                    "DELETE FROM prefix_evidence WHERE prefix_key = ?", (key,)
+                )
             return None
         return state
 
     def delete_prefix(self, key: str) -> None:
         with self._write():
             self._conn.execute("DELETE FROM prefix_states WHERE prefix_key = ?", (key,))
+            self._conn.execute("DELETE FROM prefix_evidence WHERE prefix_key = ?", (key,))
 
     def list_prefixes(self, snapshot_digest: str | None = None) -> tuple[PrefixState, ...]:
         query, params = "SELECT payload FROM prefix_states", ()
@@ -472,6 +513,77 @@ class Store:
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) AS n FROM prefix_states").fetchone()
         return int(row["n"]) if row else 0
+
+    # -- prefix verification evidence -------------------------------------------------
+
+    def save_prefix_evidence(
+        self, evidence: PrefixEvidence, repo: str | Path | None = None,
+    ) -> PrefixEvidence:
+        """Persist a prefix gate verdict keyed by its full identity and exact object."""
+        from rco.config import EVIDENCE_SCHEMA_VERSION
+
+        if not evidence.key or not evidence.prefix_key or not evidence.tree:
+            raise ValueError("prefix evidence requires key, prefix_key and tree identities")
+        source = repo or evidence.repo_path
+        repo_path = str(Path(source).resolve()) if source else ""
+        if repo_path != evidence.repo_path:
+            evidence = replace(evidence, repo_path=repo_path)
+        with self._write():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO prefix_evidence "
+                "(cache_key, prefix_key, snapshot_digest, evidence_schema_version, "
+                "payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    evidence.key, evidence.prefix_key, evidence.snapshot_digest,
+                    EVIDENCE_SCHEMA_VERSION, json.dumps(evidence.to_dict(), default=str),
+                    evidence.created_at,
+                ),
+            )
+        return evidence
+
+    def get_prefix_evidence(
+        self, key: str, *, prefix_key: str | None = None, tree: str | None = None,
+        repo: str | Path | None = None,
+    ) -> PrefixEvidence | None:
+        """Return a prefix verdict only for the exact identity and still-present object."""
+        from rco.config import EVIDENCE_SCHEMA_VERSION
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload, evidence_schema_version FROM prefix_evidence "
+                "WHERE cache_key = ?", (key,),
+            ).fetchone()
+        if not row or row["evidence_schema_version"] != EVIDENCE_SCHEMA_VERSION:
+            return None
+        evidence = PrefixEvidence.from_dict(json.loads(row["payload"]))
+        if (prefix_key is not None and evidence.prefix_key != prefix_key) or (
+            tree is not None and evidence.tree != tree
+        ):
+            return None
+        source = repo or evidence.repo_path or ""
+        repo_path = str(Path(source).resolve()) if source else ""
+        if repo_path and not _prefix_object_valid(repo_path, evidence.commit, evidence.tree):
+            self.invalidate_prefix_evidence(evidence.prefix_key)
+            return None
+        return evidence
+
+    def invalidate_prefix_evidence(self, prefix_key: str) -> int:
+        """Drop every cached verdict for a prefix whose object failed or went missing."""
+        with self._write():
+            cursor = self._conn.execute(
+                "DELETE FROM prefix_evidence WHERE prefix_key = ?", (prefix_key,)
+            )
+        return int(cursor.rowcount or 0)
+
+    def list_prefix_evidence(
+        self, snapshot_digest: str | None = None
+    ) -> tuple[PrefixEvidence, ...]:
+        query, params = "SELECT payload FROM prefix_evidence", ()
+        if snapshot_digest is not None:
+            query, params = query + " WHERE snapshot_digest = ?", (snapshot_digest,)
+        with self._lock:
+            rows = self._conn.execute(query + " ORDER BY created_at, rowid", params).fetchall()
+        return tuple(PrefixEvidence.from_dict(json.loads(row["payload"])) for row in rows)
 
     def close(self) -> None:
         with self._lock:
