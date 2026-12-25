@@ -13,7 +13,15 @@ from dataclasses import dataclass
 
 from rco.interaction import InteractionGraph
 from rco.models import CONCLUSIVE_FAILURES, Evaluation, Outcome, Snapshot, Status
-from rco.optimization import BudgetLedger, Evaluator, Relations, checked_evaluator
+from rco.optimization import (
+    DEFAULT_BATCH_SIZE,
+    BatchEvaluatorFn,
+    BudgetLedger,
+    Evaluator,
+    Relations,
+    checked_evaluator,
+    evaluate_batches,
+)
 from rco.search.neighborhood import (
     DEFAULT_NEIGHBORHOOD_SIZE,
     Proposal,
@@ -134,6 +142,8 @@ def beam_search(
     *,
     snapshot: Snapshot | None = None,
     evaluate: Evaluator | None = None,
+    batch: BatchEvaluatorFn | None = None,
+    batch_size: int | None = None,
     relations: Relations | None = None,
     interaction: InteractionGraph | None = None,
     config: BeamConfig | None = None,
@@ -160,6 +170,8 @@ def beam_search(
             ids,
             snapshot=snapshot,
             evaluate=evaluate,
+            batch=batch,
+            batch_size=batch_size,
             relations=relations,
             interaction=interaction,
             config=config,
@@ -184,12 +196,15 @@ def beam_search(
     )
     chosen_seed = settings.seed if seed is None else seed
     steps = settings.max_steps if max_steps is None else max_steps
+    limit_batch = DEFAULT_BATCH_SIZE if batch_size is None else batch_size
     if width < 1:
         raise ValueError("beam_width must be at least 1")
     if neighborhood < 0:
         raise ValueError("neighborhood_size must not be negative")
     if steps < 0:
         raise ValueError("max_steps must not be negative")
+    if limit_batch < 1:
+        raise ValueError("batch_size must be at least 1")
     if evaluate is None:
         raise ValueError("beam search needs an evaluator when enabled")
     if snapshot is not None:
@@ -244,15 +259,17 @@ def beam_search(
         )[:neighborhood]
         nodes: list[BeamNode] = []
         evaluated_keys: list[str] = []
-        for proposal, parent_key in selected:
-            if ledger.exhausted():
-                result.stop_reason = (
-                    "deadline" if ledger.deadline_reached() else "budget_exhausted"
-                )
-                break
-            evaluation = ledger.submit(checked, proposal.ids)
-            if evaluation is None:
-                break
+        outcomes = evaluate_batches(
+            [proposal.ids for proposal, _ in selected],
+            evaluate=checked,
+            batch=batch,
+            ledger=ledger,
+            batch_size=limit_batch,
+            result=None,
+        )
+        by_order = {proposal.ids: (proposal, parent_key) for proposal, parent_key in selected}
+        for order, evaluation in outcomes:
+            proposal, parent_key = by_order[order]
             seen.add(proposal.key)
             evaluated_keys.append(proposal.key)
             heuristic = evidence_aware_heuristic(
@@ -454,6 +471,7 @@ def available_strategies() -> tuple[str, ...]:
 def strategy_search(
     strategy: str = "beam", ids: Sequence[str] | None = None, *,
     snapshot: Snapshot | None = None, evaluate: Evaluator | None = None,
+    batch: BatchEvaluatorFn | None = None, batch_size: int | None = None,
     relations: Relations | None = None, interaction: InteractionGraph | None = None,
     config: BeamConfig | None = None, enabled: bool | None = None,
     initial: Iterable[str] = (), beam_width: int | None = None,
@@ -466,10 +484,10 @@ def strategy_search(
     name = strategy.lower()
     if name == "beam":
         return beam_search(
-            ids, snapshot=snapshot, evaluate=evaluate, relations=relations,
-            interaction=interaction, config=config, enabled=enabled, initial=initial,
-            beam_width=beam_width, neighborhood_size=neighborhood_size, seed=seed,
-            max_steps=max_steps, budget=budget, deadline=deadline,
+            ids, snapshot=snapshot, evaluate=evaluate, batch=batch, batch_size=batch_size,
+            relations=relations, interaction=interaction, config=config, enabled=enabled,
+            initial=initial, beam_width=beam_width, neighborhood_size=neighborhood_size,
+            seed=seed, max_steps=max_steps, budget=budget, deadline=deadline,
         )
     if name == "greedy":
         return greedy_search(
