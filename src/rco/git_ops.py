@@ -8,6 +8,7 @@ source repository is never modified and no upstream ref is ever written.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import shutil
@@ -502,6 +503,124 @@ class IntegrationResult:
 #: Serialises worktree administration: `git worktree add/remove` mutate shared state in the
 #: repository's `worktrees/` directory, so concurrent candidates must not race there.
 _WORKTREE_LOCK = threading.Lock()
+
+_UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _path_token(value: object, *, limit: int = 48) -> str:
+    """Return a bounded, filesystem-safe path component for an identifier."""
+    text = str(value)
+    safe = _UNSAFE_PATH_CHARS.sub("_", text).strip("._-") or "x"
+    return safe[:limit]
+
+
+def allocate_worktree_path(
+    work_root: str | Path,
+    run_id: str,
+    worker_id: int | str,
+    attempt: int,
+    kind: str = "cand",
+    *,
+    namespace: str = "",
+    discriminator: str | int | None = None,
+) -> Path:
+    """Return a filesystem-safe worktree path keyed by run, worker and attempt.
+
+    The readable prefix keeps the owning run/worker/attempt visible, while the digest of the
+    full raw key keeps distinct tuples distinct even after filesystem sanitisation truncates or
+    replaces characters. ``discriminator`` separates worktrees that share the same
+    run/worker/attempt tuple (for example incremental prefixes or distinct candidates handled by
+    one worker).
+    """
+    run_part = _path_token(run_id)
+    worker_part = _path_token(worker_id, limit=24)
+    attempt_part = _path_token(attempt, limit=12)
+    kind_part = _path_token(kind, limit=24) or "cand"
+    namespace_part = (
+        _UNSAFE_PATH_CHARS.sub("_", str(namespace)).lstrip("._-")[:24] if namespace else ""
+    )
+    raw_key = "\x00".join(
+        (
+            str(run_id),
+            str(worker_id),
+            str(attempt),
+            str(kind),
+            str(namespace),
+            "" if discriminator is None else str(discriminator),
+        )
+    )
+    fingerprint = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
+    name = f"{namespace_part}{kind_part}-r{run_part}-w{worker_part}-a{attempt_part}"
+    if discriminator is not None:
+        name += f"-{_path_token(discriminator, limit=32)}"
+    name += f"-{fingerprint}"
+    return Path(work_root) / name
+
+
+class WorktreeAllocator:
+    """Hands out unique detached-worktree paths for one evaluation pipeline.
+
+    Paths are keyed by run id, worker id and attempt number. ``worker_id`` defaults to a stable
+    per-thread id so concurrent ``BatchEvaluator`` workers never share a checkout; explicit
+    ``worker_id``/``attempt`` values override it. The allocator is thread-safe.
+    """
+
+    def __init__(
+        self,
+        work_root: Path,
+        *,
+        namespace: str = "",
+        run_id: str = "run",
+        worker_id: int | str | None = None,
+    ) -> None:
+        self.work_root = Path(work_root)
+        self.namespace = namespace
+        self.run_id = str(run_id)
+        self.worker_id = worker_id
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._thread_workers: dict[int, str] = {}
+        self._next_thread_worker = 0
+
+    def current_worker_id(self) -> str:
+        """Stable worker id for the calling thread, assigned lazily under a lock."""
+        ident = threading.get_ident()
+        with self._lock:
+            existing = self._thread_workers.get(ident)
+            if existing is None:
+                self._next_thread_worker += 1
+                existing = f"t{self._next_thread_worker}"
+                self._thread_workers[ident] = existing
+            return existing
+
+    def allocate(
+        self,
+        kind: str,
+        *,
+        worker_id: int | str | None = None,
+        attempt: int | None = None,
+        discriminator: str | int | None = None,
+    ) -> Path:
+        with self._lock:
+            self._seq += 1
+            sequence = self._seq
+        resolved_worker = (
+            worker_id
+            if worker_id is not None
+            else self.worker_id
+            if self.worker_id is not None
+            else self.current_worker_id()
+        )
+        resolved_attempt = sequence if attempt is None else attempt
+        return allocate_worktree_path(
+            self.work_root,
+            self.run_id,
+            resolved_worker,
+            resolved_attempt,
+            kind,
+            namespace=self.namespace,
+            discriminator=discriminator,
+        )
 
 
 def create_worktree(repo: Path, base_sha: str, destination: Path) -> Path:

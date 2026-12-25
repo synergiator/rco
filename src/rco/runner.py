@@ -5,7 +5,6 @@ from __future__ import annotations
 import fcntl
 import shutil
 import subprocess
-import threading
 import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +16,7 @@ from typing import Any
 from rco import git_ops
 from rco.config import RunConfig, VerificationPolicy
 from rco.errors import CheckpointError, RunError
+from rco.git_ops import WorktreeAllocator
 from rco.models import (
     Candidate,
     Evaluation,
@@ -43,31 +43,12 @@ class EvaluatorStats:
     durations_ms: list[int] = field(default_factory=list)
 
 
-class WorktreeAllocator:
-    """Hands out unique detached-worktree paths for one evaluation pipeline.
-
-    ``git worktree add/remove`` mutate shared repository state, and parallel candidates must
-    never collide on a directory. Every candidate attempt and every incremental prefix gets its
-    own path from here, in both search and final independent verification.
-    """
-
-    def __init__(self, work_root: Path, *, namespace: str = "") -> None:
-        self.work_root = Path(work_root)
-        self.namespace = namespace
-        self._lock = threading.Lock()
-        self._seq = 0
-
-    def allocate(self, kind: str) -> Path:
-        with self._lock:
-            self._seq += 1
-            return self.work_root / f"{self.namespace}{kind}-{self._seq:05d}"
-
-
 def _evaluate_attempt(
     *,
     candidate: tuple[str, ...],
     worktree: Path,
     attempt: int,
+    worker_id: str,
     order_pairs: tuple[tuple[str, str], ...],
     config: RunConfig,
     verifier: Verifier,
@@ -134,7 +115,12 @@ def _evaluate_attempt(
                     failed_prefix=tuple(prefix_ids),
                     failed_prefix_step=state.step,
                 )
-            prefix_worktree = allocator.allocate("prefix")
+            prefix_worktree = allocator.allocate(
+                "prefix",
+                worker_id=worker_id,
+                attempt=attempt,
+                discriminator=f"{','.join(candidate) or 'base'}-step{state.step}",
+            )
             if prefix_worktree.exists():
                 git_ops.remove_worktree(repo, prefix_worktree)
             git_ops.create_worktree(repo, str(state.commit), prefix_worktree)
@@ -229,8 +215,15 @@ def evaluate_candidate(
     attempts = config.verification.attempts
     outcomes: list[Evaluation] = []
 
+    worker_id = allocator.current_worker_id()
+    candidate_discriminator = ",".join(order) or "base"
     for attempt in range(1, attempts + 1):
-        worktree = allocator.allocate("cand")
+        worktree = allocator.allocate(
+            "cand",
+            worker_id=worker_id,
+            attempt=attempt,
+            discriminator=candidate_discriminator,
+        )
         if worktree.exists():
             git_ops.remove_worktree(repo, worktree)
         git_ops.create_worktree(repo, snapshot.base_sha, worktree)
@@ -239,6 +232,7 @@ def evaluate_candidate(
                 candidate=order,
                 worktree=worktree,
                 attempt=attempt,
+                worker_id=worker_id,
                 order_pairs=order_pairs,
                 config=config,
                 verifier=verifier,
@@ -322,7 +316,10 @@ class CandidateEvaluator:
         self.keep_worktrees = keep_worktrees
         self.snapshot_digest = snapshot.snapshot_digest()
         self.stats = EvaluatorStats()
-        self._allocator = WorktreeAllocator(work_root)
+        self._allocator = WorktreeAllocator(
+            work_root,
+            run_id=run_key(self.snapshot_digest, config.resume_digest()),
+        )
 
     # -- cache ------------------------------------------------------------------------
 
@@ -423,7 +420,11 @@ def verify_base(
         snapshot=snapshot,
         config=config,
         verifier=verifier,
-        allocator=WorktreeAllocator(work_root, namespace="base-"),
+        allocator=WorktreeAllocator(
+            work_root,
+            namespace="base-",
+            run_id=run_key(snapshot.snapshot_digest(), config.resume_digest()),
+        ),
         order=(),
         keep_worktrees=False,
     )
@@ -1389,7 +1390,11 @@ def _fresh_verification(
         snapshot=snapshot,
         config=config,
         verifier=verifier,
-        allocator=WorktreeAllocator(work_root, namespace="fresh-"),
+        allocator=WorktreeAllocator(
+            work_root,
+            namespace="fresh-",
+            run_id=run_key(snapshot.snapshot_digest(), config.resume_digest()),
+        ),
         order=order,
         expected_tree=expected_tree,
         stats=stats,

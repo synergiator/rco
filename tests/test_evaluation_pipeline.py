@@ -271,7 +271,8 @@ def test_cached_pass_is_not_substituted_for_fresh_verification(
     snapshot = git_ops.snapshot_local(repo.path)
     fresh_paths = [name for name in verified_paths if name.startswith("fresh-")]
     assert fresh_paths, "the fresh phase must actually run the gates, not trust cached PASS"
-    assert fresh_paths == ["fresh-cand-00001"]
+    assert len(fresh_paths) == 1
+    assert fresh_paths[0].startswith("fresh-cand-")
     fresh_creations = [entry for entry in created if entry[0].startswith("fresh-")]
     assert fresh_creations
     assert all(sha == snapshot.base_sha for _, sha in fresh_creations), (
