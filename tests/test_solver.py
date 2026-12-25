@@ -965,6 +965,67 @@ def test_permutation_search_above_size_guard_completes_without_factorial_blowup(
     }
 
 
+def test_inadmissible_subset_is_not_reported_as_truncated_order_space():
+    ids = ["1", "2", "3"]
+    snapshot = make_snapshot(ids)
+    relations = Relations.from_config(
+        [{"kind": "must_exclude", "prs": ["2"]}], ids
+    )
+    config = solver_config("permutation", max_permutations_per_subset=100)
+    result = SearchResult(status=Status.UNKNOWN, upper_bound=len(ids))
+    calls: list[tuple[str, ...]] = []
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        calls.append(order)
+        return Evaluation(
+            candidate=Candidate(order), outcome=Outcome.TEST_FAILURE, duration_ms=0
+        )
+
+    evaluate_subset(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        relations=relations,
+        evaluate=evaluate,
+        result=result,
+        ledger=BudgetLedger(limit=100, sink=result),
+    )
+    assert calls == []
+    assert result.order_space.to_dict() == {
+        "attempted": 0,
+        "theoretical": 0,
+        "truncated": False,
+    }
+
+
+def test_admissible_subset_keeps_full_permutation_theoretical_space():
+    ids = ["1", "2", "3"]
+    snapshot = make_snapshot(ids)
+    relations = Relations.from_config(
+        [{"kind": "must_exclude", "prs": ["1"]}], ids
+    )
+    config = solver_config("permutation", max_permutations_per_subset=100)
+    result = SearchResult(status=Status.UNKNOWN, upper_bound=len(ids))
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        return Evaluation(
+            candidate=Candidate(order), outcome=Outcome.TEST_FAILURE, duration_ms=0
+        )
+
+    evaluate_subset(
+        snapshot.canonical_ids[1:],
+        snapshot=snapshot,
+        config=config,
+        relations=relations,
+        evaluate=evaluate,
+        result=result,
+        ledger=BudgetLedger(limit=100, sink=result),
+    )
+    assert result.attempted_orders == math.factorial(len(ids) - 1)
+    assert result.theoretical_orders == math.factorial(len(ids) - 1)
+    assert result.truncated is False
+
+
 def test_canonical_mode_semantics_and_scope_are_unchanged():
     ids = ["1", "2", "3"]
     snapshot = make_snapshot(ids)

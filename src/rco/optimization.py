@@ -536,10 +536,13 @@ class SolveVerifyLearnState:
 class OrderSpaceScope:
     """Attempted-versus-theoretical order-space coverage for the explored subset.
 
-    ``theoretical`` is the size of the order space the policy declares for the largest
-    explored subset (``n!`` under permutation ordering, one canonical order otherwise).
+    ``theoretical`` is the size of the admissible order space the policy declares for the
+    largest explored subset (``n!`` under permutation ordering when the subset is admissible,
+    one canonical order when admissible, zero when the declared relations exclude the subset).
     ``attempted`` is how many distinct orders of that subset were actually generated for
-    evaluation. ``truncated`` is true when any explored subset was not fully covered.
+    evaluation. ``truncated`` is true only when an admissible subset's declared order space was
+    not fully covered; an inadmissible subset has an empty declared space and is never marked
+    truncated.
     """
 
     attempted: int = 0
@@ -799,8 +802,13 @@ def _theoretical_order_space(
 ) -> int:
     if not ids:
         return 0
+    # Declared relations are set-level: either every order of an admissible subset is
+    # admissible, or none is. An inadmissible subset therefore has an empty declared order
+    # space (zero), not a space filtered down by the relations.
+    if not relations.admissible(ids):
+        return 0
     if config.optimization.ordering is OrderingPolicy.CANONICAL:
-        return 1 if relations.admissible(snapshot.canonical(ids)) else 0
+        return 1
     return math.factorial(len(ids))
 
 
