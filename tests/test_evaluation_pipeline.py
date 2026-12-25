@@ -152,6 +152,35 @@ def test_fresh_uses_the_same_policy_as_search_for_one_candidate(
         assert getattr(fresh, field) == getattr(searched, field), field
 
 
+def test_fresh_verification_bypasses_prefix_merge_shortcuts(repo_factory, tmp_path, monkeypatch):
+    repo = repo_factory(fixtures.build_all_compatible)
+    snapshot = git_ops.snapshot_local(repo.path)
+    config = config_for(policy="final", attempts=1)
+    order = snapshot.canonical_ids
+    with Store(tmp_path / "state.sqlite3") as store:
+        evaluator = CandidateEvaluator(
+            snapshot=snapshot, config=config, store=store,
+            verifier=RecordingVerifier(), work_root=tmp_path / "search-work",
+        )
+        evaluator(order)
+        assert store.count_prefixes() == len(order)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("fresh verification consulted prefix state")
+
+    monkeypatch.setattr(git_ops, "find_reusable_prefix", forbidden)
+    monkeypatch.setattr(Store, "load_prefix", forbidden)
+    monkeypatch.setattr(Store, "list_prefixes", forbidden)
+    stats = runner.EvaluatorStats()
+    result = _fresh_verification(
+        repo=repo.path, snapshot=snapshot, config=config, verifier=RecordingVerifier(),
+        work_root=tmp_path / "fresh-work", order=order, stats=stats,
+    )
+    assert result.passed
+    assert stats.prefix_reuses == 0
+    assert stats.git_merges == len(order)
+
+
 # -- a failing fresh prefix blocks the export ------------------------------------------
 
 

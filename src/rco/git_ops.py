@@ -22,7 +22,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from rco.models import Exclusion, PullRequest, Snapshot, digest
+from rco.models import Exclusion, PrefixState, PullRequest, Snapshot, digest
 
 FIXED_IDENT = {
     "GIT_AUTHOR_NAME": "RCO",
@@ -497,6 +497,10 @@ class IntegrationResult:
     status: IntegrationStatus = IntegrationStatus.OK
     #: Return code of the failing git merge, when one failed.
     returncode: int | None = None
+    #: Leading ordered steps supplied by a recorded prefix state instead of being merged again.
+    reused_steps: int = 0
+    #: Number of ``git merge`` invocations performed in this integration (the per-run merge cost).
+    merge_count: int = 0
 
     @property
     def ok(self) -> bool:
@@ -692,20 +696,221 @@ def head_of(worktree: Path) -> str:
     return run_git(["rev-parse", "HEAD"], worktree).stdout.strip()
 
 
+def _worktree_is_clean(worktree: Path) -> bool:
+    completed = run_git(["status", "--porcelain"], worktree, check=False)
+    return completed.returncode == 0 and not completed.stdout.strip()
+
+
+def _reset_worktree_for_cold_integration(repo: Path, worktree: Path, base_sha: str) -> None:
+    if _worktree_is_clean(worktree):
+        try:
+            if head_of(worktree) == base_sha:
+                return
+        except GitError:
+            pass
+    run_git(["reset", "--hard", base_sha], worktree, check=False)
+    run_git(["clean", "-fd"], worktree, check=False)
+
+
+def _prefix_state_compatible(
+    state: PrefixState,
+    *,
+    key: str,
+    snapshot_digest: str,
+    base_sha: str,
+    order: tuple[tuple[str, str], ...],
+    length: int,
+) -> bool:
+    if state.key != key or not state.commit or not state.tree:
+        return False
+    if state.snapshot_digest and state.snapshot_digest != snapshot_digest:
+        return False
+    if state.base_sha and state.base_sha != base_sha:
+        return False
+    ids = tuple(pr_id for pr_id, _ in order[:length])
+    heads = tuple(head_sha for _, head_sha in order[:length])
+    if state.ordered_heads and tuple(state.ordered_heads) != heads:
+        return False
+    if state.ordered_ids and tuple(state.ordered_ids) != ids:
+        return False
+    return not (state.step and state.step != length)
+
+
+def _load_valid_prefix(
+    prefix_store: Any, key: str, repo: Path, expected_tree: str | None
+) -> PrefixState | None:
+    try:
+        state = prefix_store.load_prefix(key, repo)
+    except Exception:
+        return None
+    if state is None or not state.commit or not state.tree:
+        return None
+    if expected_tree is not None and state.tree != expected_tree:
+        return None
+    tree = run_git(["rev-parse", f"{state.commit}^{{tree}}"], repo, check=False)
+    if tree.returncode != 0 or tree.stdout.strip() != state.tree:
+        return None
+    return state
+
+
+def find_reusable_prefix(
+    order: tuple[tuple[str, str], ...],
+    *,
+    snapshot_digest: str,
+    base_sha: str,
+    prefix_store: Any,
+    repo: str | Path,
+    git_version_value: str | None = None,
+    integration_semantics: Mapping[str, Any] | None = None,
+) -> tuple[PrefixState, ...]:
+    """Return the longest compatible recorded contiguous prefix for ``order``."""
+    if not order or prefix_store is None or not snapshot_digest:
+        return ()
+    repo_path = Path(repo)
+    version = git_version_value or git_version(repo_path)
+    overrides = dict(integration_semantics or {})
+    keys: dict[int, str] = {}
+    for length in range(1, len(order) + 1):
+        heads = tuple(head_sha for _, head_sha in order[:length])
+        keys[length] = prefix_key(
+            snapshot_digest,
+            heads,
+            base_sha=base_sha,
+            git_version=version,
+            integration_semantics=overrides,
+        )
+    try:
+        by_key = {
+            state.key: state for state in prefix_store.list_prefixes(snapshot_digest)
+        }
+    except Exception:
+        return ()
+    selected = 0
+    for length in range(len(order), 0, -1):
+        state = by_key.get(keys[length])
+        if state is not None and _prefix_state_compatible(
+            state,
+            key=keys[length],
+            snapshot_digest=snapshot_digest,
+            base_sha=base_sha,
+            order=order,
+            length=length,
+        ):
+            selected = length
+            break
+    if selected == 0:
+        return ()
+    states: list[PrefixState] = []
+    for length in range(1, selected + 1):
+        state = by_key.get(keys[length])
+        if state is None or not _prefix_state_compatible(
+            state,
+            key=keys[length],
+            snapshot_digest=snapshot_digest,
+            base_sha=base_sha,
+            order=order,
+            length=length,
+        ):
+            return ()
+        loaded = _load_valid_prefix(prefix_store, keys[length], repo_path, state.tree)
+        if loaded is None:
+            return ()
+        states.append(loaded)
+    return tuple(states)
+
+
 def integrate(
     repo: Path,
     worktree: Path,
     base_sha: str,
     order: tuple[tuple[str, str], ...],
+    *,
+    snapshot_digest: str = "",
+    prefix_store: Any | None = None,
+    reuse_prefix: bool = True,
+    git_version_value: str | None = None,
+    integration_semantics: Mapping[str, Any] | None = None,
 ) -> IntegrationResult:
     """Merge ``order`` ([(pr_id, sha)]) sequentially on top of ``base_sha``.
 
     Integration stops at the first conflicting step: a candidate whose intermediate states do
     not all merge is not admissible under either policy, so there is nothing to gain from
-    continuing. The states recorded before the conflict are returned with the candidate.
+    continuing. When an ordered prefix has been recorded and its objects still exist, the
+    disposable worktree is checked out at that prefix commit and only the remaining suffix is
+    merged. Any missing object, incompatible key or dirty worktree falls back to a cold
+    integration from the pinned base. The states recorded before the conflict are returned with
+    the candidate.
     """
     states: list[IntegrationState] = []
     last_conflicts: list[str] = []
+    reused_steps = 0
+    merge_count = 0
+    version = git_version_value or git_version(repo)
+    semantics = {**DEFAULT_INTEGRATION_SEMANTICS, **dict(integration_semantics or {})}
+    can_persist = prefix_store is not None and bool(snapshot_digest) and reuse_prefix
+
+    if reuse_prefix and prefix_store is not None and snapshot_digest and order:
+        if _worktree_is_clean(worktree):
+            reusable = find_reusable_prefix(
+                order,
+                snapshot_digest=snapshot_digest,
+                base_sha=base_sha,
+                prefix_store=prefix_store,
+                repo=repo,
+                git_version_value=version,
+                integration_semantics=semantics,
+            )
+            if reusable:
+                try:
+                    run_git(["checkout", "--detach", reusable[-1].commit], worktree)
+                except GitError:
+                    reusable = ()
+                else:
+                    reused_steps = len(reusable)
+                    for index, stored in enumerate(reusable, start=1):
+                        pr_id, head_sha = order[index - 1]
+                        states.append(
+                            IntegrationState(
+                                step=index,
+                                pr_id=pr_id,
+                                head_sha=head_sha,
+                                ok=True,
+                                commit=stored.commit,
+                                tree=stored.tree,
+                            )
+                        )
+        if not reused_steps:
+            _reset_worktree_for_cold_integration(repo, worktree, base_sha)
+    else:
+        _reset_worktree_for_cold_integration(repo, worktree, base_sha)
+
+    def persist_success(step_state: IntegrationState) -> None:
+        if not can_persist or not step_state.ok or not step_state.commit or not step_state.tree:
+            return
+        prefix_ids = tuple(pr_id for pr_id, _ in order[: step_state.step])
+        prefix_heads = tuple(head_sha for _, head_sha in order[: step_state.step])
+        key = prefix_key(
+            snapshot_digest,
+            prefix_heads,
+            base_sha=base_sha,
+            git_version=version,
+            integration_semantics=semantics,
+        )
+        stored = PrefixState(
+            key=key,
+            snapshot_digest=snapshot_digest,
+            base_sha=base_sha,
+            ordered_ids=prefix_ids,
+            ordered_heads=prefix_heads,
+            commit=step_state.commit,
+            tree=step_state.tree,
+            step=step_state.step,
+            git_version=version,
+            integration_semantics=dict(semantics),
+            repo_path=str(Path(repo).resolve()),
+        )
+        with contextlib.suppress(Exception):
+            prefix_store.save_prefix(stored, repo)
 
     def interrupted_result(
         index: int, pr_id: str, head_sha: str, message: str, returncode: int | None
@@ -731,9 +936,14 @@ def integrate(
             detail=message,
             status=IntegrationStatus.INTERRUPTED,
             returncode=returncode,
+            reused_steps=reused_steps,
+            merge_count=merge_count,
         )
 
-    for index, (pr_id, head_sha) in enumerate(order, start=1):
+    for index, (pr_id, head_sha) in enumerate(
+        order[reused_steps:], start=reused_steps + 1
+    ):
+        merge_count += 1
         try:
             merge = run_git(
                 [
@@ -765,16 +975,16 @@ def integrate(
             step_tree = run_git(
                 ["rev-parse", f"{commit.stdout.strip()}^{{tree}}"], worktree, check=False
             )
-            states.append(
-                IntegrationState(
-                    step=index,
-                    pr_id=pr_id,
-                    head_sha=head_sha,
-                    ok=True,
-                    commit=commit.stdout.strip(),
-                    tree=step_tree.stdout.strip() if step_tree.returncode == 0 else None,
-                )
+            step_state = IntegrationState(
+                step=index,
+                pr_id=pr_id,
+                head_sha=head_sha,
+                ok=True,
+                commit=commit.stdout.strip(),
+                tree=step_tree.stdout.strip() if step_tree.returncode == 0 else None,
             )
+            states.append(step_state)
+            persist_success(step_state)
             continue
 
         # Positive evidence of a conflict is an unmerged index entry. A non-zero merge without
@@ -831,6 +1041,8 @@ def integrate(
             detail=detail,
             status=status,
             returncode=merge.returncode,
+            reused_steps=reused_steps,
+            merge_count=merge_count,
         )
 
     final_head = head_of(worktree)
@@ -843,8 +1055,9 @@ def integrate(
         conflict_files=(),
         detail="",
         status=IntegrationStatus.OK,
+        reused_steps=reused_steps,
+        merge_count=merge_count,
     )
-
 
 def verified_ref_name(
     *,

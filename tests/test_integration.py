@@ -12,12 +12,14 @@ from rco.config import RunConfig
 from rco.models import Outcome, Status
 from rco.runner import (
     RunError,
+    Verifier,
     build_report,
     render_markdown,
     run_optimize,
     verify_candidate,
 )
 from rco.store import Store
+from rco.verification import GateResult
 from tests import fixtures
 from tests.fixtures import PYTEST_COMMAND
 
@@ -138,6 +140,91 @@ def test_integration_detects_textual_conflict(repo_factory, tmp_path):
         assert not result.states[-1].ok
     finally:
         git_ops.remove_worktree(repo, worktree)
+
+
+def _integrate_in_worktree(repo, snapshot, tmp_path, name, order, **kwargs):
+    worktree = tmp_path / name
+    git_ops.create_worktree(repo, snapshot.base_sha, worktree)
+    try:
+        return git_ops.integrate(repo, worktree, snapshot.base_sha, order, **kwargs)
+    finally:
+        git_ops.remove_worktree(repo, worktree)
+
+
+def _prefix_repo(repo_factory):
+    repo = repo_factory(fixtures.build_all_compatible)
+    snapshot = git_ops.snapshot_local(repo, "main")
+    full = tuple((pr.id, pr.sha) for pr in snapshot.prs)
+    return repo, snapshot, full, snapshot.snapshot_digest()
+
+
+def _warm(repo, snapshot, tmp_path, store, order, digest):
+    return _integrate_in_worktree(
+        repo, snapshot, tmp_path, "warm", order, snapshot_digest=digest,
+        prefix_store=store, git_version_value=snapshot.git_version,
+    )
+
+
+def test_longest_prefix_reuse_matches_cold_integration_and_cuts_merges(repo_factory, tmp_path):
+    repo, snapshot, full, digest = _prefix_repo(repo_factory)
+    cold = _integrate_in_worktree(repo, snapshot, tmp_path, "cold", full)
+    assert cold.ok and cold.reused_steps == 0 and cold.merge_count == 3
+    with Store(tmp_path / "prefix.sqlite3") as store:
+        first = _warm(repo, snapshot, tmp_path, store, full[:2], digest)
+        assert first.ok and first.merge_count == 2 and store.count_prefixes() == 2
+        warmed = _warm(repo, snapshot, tmp_path, store, full, digest)
+        assert warmed.ok and warmed.reused_steps == 2 and warmed.merge_count == 1
+        assert (warmed.head_sha, warmed.tree_sha) == (cold.head_sha, cold.tree_sha)
+        assert store.count_prefixes() == 3
+
+
+def test_missing_prefix_object_forces_cold_recomputation(repo_factory, tmp_path):
+    repo, snapshot, full, digest = _prefix_repo(repo_factory)
+    cold = _integrate_in_worktree(repo, snapshot, tmp_path, "cold", full)
+    with Store(tmp_path / "prefix.sqlite3") as store:
+        _warm(repo, snapshot, tmp_path, store, full[:2], digest)
+        recorded = max(store.list_prefixes(digest), key=lambda item: item.step)
+        git_ops.run_git(["update-ref", "-d", git_ops.prefix_ref_name(recorded.key)], repo)
+        (repo.path / ".git" / "objects" / recorded.commit[:2] / recorded.commit[2:]).unlink()
+        result = _warm(repo, snapshot, tmp_path, store, full, digest)
+    assert result.ok and result.reused_steps == 0 and result.merge_count == 3
+    assert (result.head_sha, result.tree_sha) == (cold.head_sha, cold.tree_sha)
+
+
+def test_dirty_worktree_falls_back_to_cold_integration(repo_factory, tmp_path):
+    repo, snapshot, full, digest = _prefix_repo(repo_factory)
+    cold = _integrate_in_worktree(repo, snapshot, tmp_path, "cold", full)
+    with Store(tmp_path / "prefix.sqlite3") as store:
+        _warm(repo, snapshot, tmp_path, store, full[:2], digest)
+        worktree = tmp_path / "dirty"
+        git_ops.create_worktree(repo, snapshot.base_sha, worktree)
+        try:
+            (worktree / "untracked.tmp").write_text("output\n", encoding="utf-8")
+            result = git_ops.integrate(
+                repo, worktree, snapshot.base_sha, full, snapshot_digest=digest,
+                prefix_store=store, git_version_value=snapshot.git_version,
+            )
+        finally:
+            git_ops.remove_worktree(repo, worktree)
+    assert result.ok and result.reused_steps == 0 and result.merge_count == 3
+    assert (result.head_sha, result.tree_sha) == (cold.head_sha, cold.tree_sha)
+
+
+def test_report_accounts_prefix_reuse_and_merges(repo_factory, tmp_path, monkeypatch):
+    def gate(self, path):
+        names = {item.name for item in (path / "src" / "pkg").glob("*.py")}
+        outcome = Outcome.PASS
+        if {"alpha.py", "beta.py", "gamma.py"} <= names:
+            outcome = Outcome.TEST_FAILURE
+        return GateResult(outcome, (), detail="gate")
+
+    monkeypatch.setattr(Verifier, "verify", gate)
+    repo = repo_factory(fixtures.build_all_compatible)
+    report, _ = optimize(repo, config_for(mode="exact"), tmp_path)
+    accounting = report["accounting"]
+    assert accounting["prefix_reuses"] > 0
+    assert accounting["prefix_steps_reused"] > 0
+    assert accounting["git_merges"] > 0
 
 
 def test_order_dependence_is_semantic_not_structural(repo_factory, tmp_path):
