@@ -10,12 +10,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from rco.models import Evaluation, Snapshot, digest
+from rco.git_ops import GitError, commit_exists, export_prefix_ref, tree_exists
+from rco.models import Evaluation, PrefixState, Snapshot, digest
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -66,6 +68,24 @@ CREATE TABLE IF NOT EXISTS quarantine (
     payload          TEXT NOT NULL,
     created_at       TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS prefix_states (
+    prefix_key       TEXT PRIMARY KEY,
+    snapshot_digest  TEXT NOT NULL,
+    base_sha         TEXT NOT NULL,
+    ordered_ids      TEXT NOT NULL,
+    ordered_heads    TEXT NOT NULL,
+    step             INTEGER NOT NULL,
+    commit_sha       TEXT NOT NULL,
+    tree_sha         TEXT NOT NULL,
+    git_version      TEXT NOT NULL,
+    semantics        TEXT NOT NULL,
+    repo_path        TEXT NOT NULL,
+    payload          TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS prefix_states_snapshot ON prefix_states(snapshot_digest);
 """
 
 
@@ -361,6 +381,97 @@ class Store:
     def clear_checkpoint(self, run_id: str) -> None:
         with self._write():
             self._conn.execute("DELETE FROM search_progress WHERE run_id = ?", (run_id,))
+
+    # -- ordered-prefix merge states -------------------------------------------------
+
+    def save_prefix(self, state: PrefixState, repo: str | Path | None = None) -> PrefixState:
+        """Persist one successful prefix's immutable commit/tree identity and local ref."""
+        if not state.key or not state.commit or not state.tree:
+            raise ValueError("a prefix state requires key, commit and tree identities")
+        source = repo or state.repo_path
+        repo_path = str(Path(source).resolve()) if source else ""
+        if repo_path:
+            if commit_exists(repo_path, state.commit) and tree_exists(repo_path, state.tree):
+                with suppress(GitError):
+                    export_prefix_ref(repo_path, state.key, state.commit)
+            if repo_path != state.repo_path:
+                state = replace(state, repo_path=repo_path)
+        with self._write():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO prefix_states "
+                "(prefix_key, snapshot_digest, base_sha, ordered_ids, ordered_heads, step, "
+                "commit_sha, tree_sha, git_version, semantics, repo_path, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    state.key, state.snapshot_digest, state.base_sha,
+                    json.dumps(list(state.ordered_ids)), json.dumps(list(state.ordered_heads)),
+                    state.step, state.commit, state.tree, state.git_version,
+                    json.dumps(state.integration_semantics, sort_keys=True, default=str),
+                    state.repo_path, json.dumps(state.to_dict(), default=str), state.created_at,
+                ),
+            )
+        return state
+
+    def load_prefix(self, key: str, repo: str | Path | None = None) -> PrefixState | None:
+        """Return a prefix only while its recorded commit and tree still exist in Git."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload FROM prefix_states WHERE prefix_key = ?", (key,)
+            ).fetchone()
+        if not row:
+            return None
+        state = PrefixState.from_dict(json.loads(row["payload"]))
+        repo_path = repo or state.repo_path or None
+        if not repo_path or not (
+            commit_exists(repo_path, state.commit)
+            and (not state.tree or tree_exists(repo_path, state.tree))
+        ):
+            with self._write():
+                self._conn.execute(
+                    "DELETE FROM prefix_states WHERE prefix_key = ? AND commit_sha = ? "
+                    "AND tree_sha = ?",
+                    (key, state.commit, state.tree),
+                )
+            return None
+        return state
+
+    def delete_prefix(self, key: str) -> None:
+        with self._write():
+            self._conn.execute("DELETE FROM prefix_states WHERE prefix_key = ?", (key,))
+
+    def list_prefixes(self, snapshot_digest: str | None = None) -> tuple[PrefixState, ...]:
+        query, params = "SELECT payload FROM prefix_states", ()
+        if snapshot_digest is not None:
+            query, params = query + " WHERE snapshot_digest = ?", (snapshot_digest,)
+        with self._lock:
+            rows = self._conn.execute(query + " ORDER BY created_at, rowid", params).fetchall()
+        return tuple(PrefixState.from_dict(json.loads(row["payload"])) for row in rows)
+
+    def gc_prefixes(
+        self, live_keys: Iterable[str] = (), max_delete: int = 100
+    ) -> tuple[str, ...]:
+        """Delete at most max_delete non-live prefix rows; live keys are never removed."""
+        bound = max(0, int(max_delete))
+        live = {str(key) for key in live_keys}
+        deleted: list[str] = []
+        with self._write():
+            rows = self._conn.execute(
+                "SELECT prefix_key FROM prefix_states ORDER BY created_at, rowid"
+            ).fetchall()
+            for row in rows:
+                if len(deleted) >= bound:
+                    break
+                if row["prefix_key"] not in live:
+                    self._conn.execute(
+                        "DELETE FROM prefix_states WHERE prefix_key = ?", (row["prefix_key"],)
+                    )
+                    deleted.append(row["prefix_key"])
+        return tuple(deleted)
+
+    def count_prefixes(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM prefix_states").fetchone()
+        return int(row["n"]) if row else 0
 
     def close(self) -> None:
         with self._lock:
