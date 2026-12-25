@@ -10,6 +10,7 @@ is testable against an in-memory oracle.
 
 from __future__ import annotations
 
+import heapq
 import itertools
 import math
 import random
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rco.config import BoundSource, OrderingPolicy, RunConfig, SearchMode, SolverConfig
-from rco.errors import CheckpointError
+from rco.errors import CheckpointError, ConfigError
 from rco.models import (
     Candidate,
     Evaluation,
@@ -233,6 +234,96 @@ class SearchProgress:
 # --------------------------------------------------------------------------------------
 
 
+def _find_dependency_cycles(
+    dependencies: Sequence[tuple[str, str]],
+    ids: Sequence[str] | None = None,
+) -> tuple[tuple[str, ...], ...]:
+    """Deterministically report cycles among declared ``(dependent, support)`` edges only."""
+    universe = set(ids) if ids is not None else None
+    adjacency: dict[str, set[str]] = {}
+    for dependent, support in dependencies:
+        if universe is None or (dependent in universe and support in universe):
+            adjacency.setdefault(support, set()).add(dependent)
+            adjacency.setdefault(dependent, set())
+    color: dict[str, int] = {}
+    cycles: set[tuple[str, ...]] = set()
+    for start in sorted(adjacency):
+        if color.get(start, 0):
+            continue
+        path, position = [start], {start: 0}
+        color[start] = 1
+        stack = [(start, iter(sorted(adjacency[start])))]
+        while stack:
+            node, successors = stack[-1]
+            nxt = next(successors, None)
+            if nxt is None:
+                stack.pop()
+                path.pop()
+                position.pop(node, None)
+                color[node] = 2
+            elif color.get(nxt, 0) == 0:
+                color[nxt] = 1
+                position[nxt] = len(path)
+                path.append(nxt)
+                stack.append((nxt, iter(sorted(adjacency[nxt]))))
+            elif color[nxt] == 1:
+                cycle = path[position[nxt] :]
+                first = min(range(len(cycle)), key=cycle.__getitem__)
+                cycles.add(tuple(cycle[first:]) + tuple(cycle[:first]))
+    return tuple(sorted(cycles))
+
+
+def _cycle_diagnostics(cycles: Sequence[Sequence[str]]) -> str:
+    rendered = [" -> ".join((*cycle, cycle[0])) for cycle in cycles]
+    return "dependency cycle in declared depends_on relations: " + "; ".join(rendered)
+
+
+def stable_topological_order(
+    ids: Sequence[str],
+    dependencies: Sequence[tuple[str, str]],
+    *,
+    tie_break: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Deterministic topological order honouring declared dependencies; ``tie_break`` only ranks."""
+    selected = list(dict.fromkeys(ids))
+    if not selected:
+        return ()
+    selected_set = set(selected)
+    edges = [
+        (dependent, support)
+        for dependent, support in dependencies
+        if dependent in selected_set and support in selected_set
+    ]
+    cycles = _find_dependency_cycles(edges, selected)
+    if cycles:
+        raise ConfigError(_cycle_diagnostics(cycles))
+    priority = list(tie_break) if tie_break is not None else selected
+    rank = {pr_id: index for index, pr_id in enumerate(priority)}
+    fallback = len(priority)
+
+    def key(pr_id: str) -> tuple[int, str]:
+        return (rank.get(pr_id, fallback), pr_id)
+
+    prerequisites: dict[str, set[str]] = {pr_id: set() for pr_id in selected}
+    dependents: dict[str, set[str]] = {pr_id: set() for pr_id in selected}
+    for dependent, support in edges:
+        prerequisites[dependent].add(support)
+        dependents[support].add(dependent)
+    ready = [(key(pr_id), pr_id) for pr_id in selected if not prerequisites[pr_id]]
+    heapq.heapify(ready)
+    ordered: list[str] = []
+    while ready:
+        _, pr_id = heapq.heappop(ready)
+        ordered.append(pr_id)
+        for dependent in sorted(dependents[pr_id]):
+            prerequisites[dependent].discard(pr_id)
+            if not prerequisites[dependent]:
+                heapq.heappush(ready, (key(dependent), dependent))
+    if len(ordered) != len(selected):  # pragma: no cover - cycles were checked above
+        raise ConfigError(_cycle_diagnostics(_find_dependency_cycles(edges, selected)))
+    return tuple(ordered)
+
+
 @dataclass(frozen=True, slots=True)
 class Relations:
     """Constraints that are part of the declared problem, not search heuristics."""
@@ -295,6 +386,25 @@ class Relations:
             if size not in (0, len(group)):
                 return False
         return True
+
+    def dependency_cycles(self, ids: Sequence[str] | None = None) -> tuple[tuple[str, ...], ...]:
+        """Declared dependency cycles, optionally restricted to a subset, deterministically."""
+        return _find_dependency_cycles(self.dependencies, ids)
+
+    def dependency_violations(self, order: Sequence[str]) -> tuple[tuple[str, str], ...]:
+        """Declared ``(dependent, support)`` pairs whose required precedence is violated."""
+        position = {pr_id: index for index, pr_id in enumerate(order)}
+        return tuple(
+            (dependent, support)
+            for dependent, support in self.dependencies
+            if dependent in position
+            and support in position
+            and position[support] > position[dependent]
+        )
+
+    def respects_dependencies(self, order: Sequence[str]) -> bool:
+        """True when every declared dependency inside the order has support first."""
+        return not self.dependency_violations(order)
 
 
 def independent_set_upper_bound(ids: Sequence[str], relations: Relations) -> int:
@@ -762,17 +872,70 @@ def permutations_of(
     return list(iter_permutations_of(ids, budget, seed, max_size))
 
 
+def _guided_order_candidates(
+    canonical: Sequence[str],
+    snapshot: Snapshot,
+    config: RunConfig,
+    relations: Relations,
+    *,
+    graph: Any | None = None,
+) -> list[tuple[str, ...]]:
+    """Bounded unique orders: canonical, admissible reverse, then dependency-respecting
+    topological orders whose tie-breaks may be ranked by ancestry/interaction evidence."""
+    cycles = relations.dependency_cycles(canonical)
+    if cycles:
+        raise ConfigError(_cycle_diagnostics(cycles))
+    limit = config.optimization.guided_order.max_candidates
+    produced: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def add(order: Sequence[str]) -> None:
+        candidate = tuple(order)
+        if len(produced) < limit and candidate not in seen:
+            seen.add(candidate)
+            produced.append(candidate)
+
+    base = tuple(canonical)
+    add(base)
+    reverse = tuple(reversed(base))
+    if reverse not in seen and relations.respects_dependencies(reverse):
+        add(reverse)
+    if len(produced) >= limit:
+        return produced
+    if graph is None and len(base) > 1:
+        from rco.interaction import build_interaction_graph
+
+        graph = build_interaction_graph(snapshot, include_git_hints=False)
+    tie_breaks: list[Sequence[str]] = [base, reverse]
+    if graph is not None:
+        tie_breaks += [graph.stacked_order(base), graph.low_overlap_order(base)]
+    for tie_break in tie_breaks:
+        if len(produced) >= limit:
+            break
+        add(stable_topological_order(base, relations.dependencies, tie_break=tie_break))
+    return produced
+
+
 def iter_order_candidates(
     ids: Sequence[str],
     snapshot: Snapshot,
     config: RunConfig,
     relations: Relations,
+    *,
+    graph: Any | None = None,
 ) -> Iterator[tuple[str, ...]]:
     """Lazily yield admissible ordered candidates under the declared ordering policy."""
     canonical = snapshot.canonical(ids)
     if config.optimization.ordering is OrderingPolicy.CANONICAL:
         if relations.admissible(canonical):
             yield canonical
+        return
+    if config.optimization.ordering is OrderingPolicy.GUIDED:
+        if not relations.admissible(canonical):
+            return
+        yield from _guided_order_candidates(
+            canonical, snapshot, config, relations, graph=graph
+        )
         return
     for order in iter_permutations_of(
         canonical,
@@ -789,9 +952,11 @@ def order_candidates(
     snapshot: Snapshot,
     config: RunConfig,
     relations: Relations,
+    *,
+    graph: Any | None = None,
 ) -> list[tuple[str, ...]]:
     """Bounded ordered candidates for a subset under the declared ordering policy."""
-    return list(iter_order_candidates(ids, snapshot, config, relations))
+    return list(iter_order_candidates(ids, snapshot, config, relations, graph=graph))
 
 
 def _theoretical_order_space(
@@ -809,6 +974,12 @@ def _theoretical_order_space(
         return 0
     if config.optimization.ordering is OrderingPolicy.CANONICAL:
         return 1
+    if config.optimization.ordering is OrderingPolicy.GUIDED:
+        return len(
+            _guided_order_candidates(
+                snapshot.canonical(ids), snapshot, config, relations
+            )
+        )
     return math.factorial(len(ids))
 
 

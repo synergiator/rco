@@ -7,12 +7,20 @@ loaded once, validated, and recorded verbatim in every report and cache identity
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from rco.errors import ConfigError
 from rco.models import digest
@@ -23,6 +31,10 @@ CONFIG_VERSION = 1
 #: older version, because the meaning of a stored verdict changed and old records must not be
 #: reinterpreted under new semantics.
 EVIDENCE_SCHEMA_VERSION = 4
+
+#: Version of the opt-in guided-order policy. Unknown versions are rejected rather than
+#: silently interpreted with different ordering semantics.
+GUIDED_ORDER_POLICY_VERSION = 1
 
 #: Ambient environment variables candidate gate processes inherit. Everything else (provider
 #: tokens, SSH agents, cloud credentials, Docker sockets, HOME) is dropped. Declared
@@ -56,6 +68,55 @@ class VerificationPolicy(StrEnum):
 class OrderingPolicy(StrEnum):
     CANONICAL = "canonical"
     PERMUTATION = "permutation"
+    GUIDED = "guided"
+
+
+def _guided_version_error(payload: Any) -> str | None:
+    """Diagnose an unsupported guided-order policy version from a raw mapping."""
+    if not isinstance(payload, Mapping) or "version" not in payload:
+        return None
+    version = payload["version"]
+    try:
+        if int(version) == GUIDED_ORDER_POLICY_VERSION:
+            return None
+    except (TypeError, ValueError):
+        pass
+    return f"unsupported guided-order policy version {version}"
+
+
+def _optimization_version_error(payload: Any) -> str | None:
+    if not isinstance(payload, Mapping):
+        return None
+    guided = payload.get("guided_order")
+    return _guided_version_error(guided) if isinstance(guided, Mapping) else None
+
+
+def _raise_guided_version(exc: ValidationError, message: str | None) -> None:
+    if message is not None:
+        raise ConfigError(message) from exc
+    raise exc
+
+
+class GuidedOrderPolicy(BaseModel):
+    """Versioned, bounded policy for opt-in guided ordering (default ordering stays canonical)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = GUIDED_ORDER_POLICY_VERSION
+    max_candidates: int = Field(default=8, ge=1, le=256)
+
+    def __init__(self, **data: Any) -> None:
+        message = _guided_version_error(data)
+        if message is not None:
+            raise ConfigError(message)
+        super().__init__(**data)
+
+    @classmethod
+    def model_validate(cls, obj: Any, *args: Any, **kwargs: Any) -> GuidedOrderPolicy:
+        try:
+            return super().model_validate(obj, *args, **kwargs)
+        except ValidationError as exc:
+            _raise_guided_version(exc, _guided_version_error(obj))
 
 
 class SearchMode(StrEnum):
@@ -223,8 +284,23 @@ class SolverConfig(BaseModel):
 class OptimizationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    def __init__(self, **data: Any) -> None:
+        try:
+            super().__init__(**data)
+        except ValidationError as exc:
+            _raise_guided_version(exc, _optimization_version_error(data))
+
+    @classmethod
+    def model_validate(cls, obj: Any, *args: Any, **kwargs: Any) -> OptimizationConfig:
+        try:
+            return super().model_validate(obj, *args, **kwargs)
+        except ValidationError as exc:
+            _raise_guided_version(exc, _optimization_version_error(obj))
+
     mode: SearchMode = SearchMode.BUDGETED
     ordering: OrderingPolicy = OrderingPolicy.CANONICAL
+    #: Versioned guided-order policy consumed only when ``ordering: guided`` is selected.
+    guided_order: GuidedOrderPolicy = Field(default_factory=GuidedOrderPolicy)
     workers: int = Field(default=4, ge=1, le=256)
     max_evaluations: int | None = Field(default=1000, ge=1)
     #: Legacy subset-size guard retained for configuration compatibility; permutation
@@ -251,6 +327,20 @@ class ResourceConfig(BaseModel):
 
 class RunConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    def __init__(self, **data: Any) -> None:
+        try:
+            super().__init__(**data)
+        except ValidationError as exc:
+            _raise_guided_version(exc, _optimization_version_error(data.get("optimization")))
+
+    @classmethod
+    def model_validate(cls, obj: Any, *args: Any, **kwargs: Any) -> RunConfig:
+        try:
+            return super().model_validate(obj, *args, **kwargs)
+        except ValidationError as exc:
+            payload = obj.get("optimization") if isinstance(obj, Mapping) else None
+            _raise_guided_version(exc, _optimization_version_error(payload))
 
     version: Literal[1] = CONFIG_VERSION
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
