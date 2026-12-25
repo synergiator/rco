@@ -455,9 +455,9 @@ def build_report(
     if config.optimization.ordering.value == "permutation":
         notes.append(
             "permutation ordering explored at most "
-            f"{config.optimization.max_permutations_per_subset} orders per subset (subsets above "
-            f"{config.optimization.max_permutation_size} PRs use canonical order only); any "
-            "optimality claim is exact over that sampled order space, not over all permutations"
+            f"{config.optimization.max_permutations_per_subset} unique orders per subset "
+            "lazily (larger subsets are not degraded to canonical-only); any optimality claim "
+            "is exact over the attempted order space, not over all permutations"
         )
     excluded = [
         {
@@ -532,6 +532,11 @@ def build_report(
             "budget_exhausted": result.exhausted,
             "deadline_reached": bool(getattr(result, "deadline_reached", False)),
             "stop_reason": getattr(result, "stop_reason", ""),
+            "attempted_orders": result.attempted_orders,
+            "theoretical_orders": result.theoretical_orders,
+            "order_space_truncated": result.order_space_truncated,
+            "truncated": result.truncated,
+            "order_space": result.order_space.to_dict(),
             "evaluation_budget": config.optimization.max_evaluations,
             "evaluations_spent": result.evaluations,
             "bound": _bound_block(result, relations),

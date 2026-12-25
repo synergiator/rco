@@ -227,7 +227,8 @@ class OptimizationConfig(BaseModel):
     ordering: OrderingPolicy = OrderingPolicy.CANONICAL
     workers: int = Field(default=4, ge=1, le=256)
     max_evaluations: int | None = Field(default=1000, ge=1)
-    #: Guard against factorial blowup in permutation mode (max subset size to permute).
+    #: Legacy subset-size guard retained for configuration compatibility; permutation
+    #: generation is now lazily budget-bounded and no longer falls back to canonical-only.
     max_permutation_size: int = Field(default=6, ge=1, le=10)
     #: Maximum number of ordered candidates enumerated per subset in permutation mode.
     max_permutations_per_subset: int = Field(default=8, ge=1)

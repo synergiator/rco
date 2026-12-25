@@ -97,8 +97,9 @@ first two may restrict exact search."*
 - **`ordering: canonical`** — a subset has exactly one candidate order, so a conclusive failure
   of that ordered candidate is a conclusive failure of the subset. The no-good excludes exactly
   that set, which is what the evidence supports and what ADR-004 specifies.
-- **`ordering: permutation`** — `permutations_of` *samples* orders, bounded by
-  `max_permutations_per_subset` and `max_permutation_size`. A set that failed every sampled order
+- **`ordering: permutation`** — `iter_permutations_of` *samples* orders lazily, bounded by
+  `max_permutations_per_subset` (and never by the legacy `max_permutation_size` fallback, which
+  is now only accepted for configuration compatibility). A set that failed every sampled order
   is not proven infeasible: an untried order may pass. "Set `S` fails" is not even expressible as
   evidence about the set. Every permutation-mode no-good is therefore `heuristic`, and the
   certified model for a permutation run contains no no-goods at all.
