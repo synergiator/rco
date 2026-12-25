@@ -6,6 +6,7 @@ loaded once, validated, and recorded verbatim in every report and cache identity
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from enum import StrEnum
@@ -92,6 +93,26 @@ def _optimization_version_error(payload: Any) -> str | None:
 
 
 def _raise_guided_version(exc: ValidationError, message: str | None) -> None:
+    if message is not None:
+        raise ConfigError(message) from exc
+    raise exc
+
+
+def _worker_budget_error(exc: ValidationError) -> str | None:
+    """Diagnose impossible worker admission budgets from a validation failure."""
+    messages: list[str] = []
+    for error in exc.errors():
+        loc = tuple(str(part) for part in error.get("loc", ()))
+        cause = error.get("ctx", {}).get("error")
+        text = str(cause) if cause is not None else str(error.get("msg", ""))
+        if "worker_budget." in text or "worker_budget" in loc:
+            messages.append(text)
+    if not messages:
+        return None
+    return "; ".join(dict.fromkeys(messages))
+
+
+def _raise_worker_budget(exc: ValidationError, message: str | None) -> None:
     if message is not None:
         raise ConfigError(message) from exc
     raise exc
@@ -317,7 +338,73 @@ class OptimizationConfig(BaseModel):
     solver: SolverConfig = Field(default_factory=lambda: SolverConfig())
 
 
+class WorkerBudgetConfig(BaseModel):
+    """Declared host-level admission budgets for parallel evaluation workers.
+
+    These budgets are distinct from the declared container limits in :class:`ResourceConfig`:
+    host resources are never treated as a container quota, and a container limit never enlarges
+    the host budget.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    worker_cap: int = 4
+    total_cpu: float = 8.0
+    total_ram_mb: float = 16384.0
+    cpu_per_worker: float = 1.0
+    ram_mb_per_worker: float = 2048.0
+    disk_budget_mb: float = 102400.0
+
+    def __init__(self, **data: Any) -> None:
+        try:
+            super().__init__(**data)
+        except ValidationError as exc:
+            _raise_worker_budget(exc, _worker_budget_error(exc))
+
+    @classmethod
+    def model_validate(cls, obj: Any, *args: Any, **kwargs: Any) -> WorkerBudgetConfig:
+        try:
+            return super().model_validate(obj, *args, **kwargs)
+        except ValidationError as exc:
+            _raise_worker_budget(exc, _worker_budget_error(exc))
+
+    @model_validator(mode="after")
+    def _valid_budget(self) -> WorkerBudgetConfig:
+        problems: list[str] = []
+        if self.worker_cap <= 0:
+            problems.append(
+                f"worker_budget.worker_cap must be at least 1, got {self.worker_cap!r}"
+            )
+        for field in (
+            "total_cpu",
+            "total_ram_mb",
+            "cpu_per_worker",
+            "ram_mb_per_worker",
+            "disk_budget_mb",
+        ):
+            value = getattr(self, field)
+            if not math.isfinite(value) or value <= 0:
+                problems.append(
+                    f"worker_budget.{field} must be finite and positive, got {value!r}"
+                )
+        if self.cpu_per_worker > self.total_cpu:
+            problems.append(
+                f"worker_budget.cpu_per_worker ({self.cpu_per_worker:g}) exceeds "
+                f"worker_budget.total_cpu ({self.total_cpu:g})"
+            )
+        if self.ram_mb_per_worker > self.total_ram_mb:
+            problems.append(
+                f"worker_budget.ram_mb_per_worker ({self.ram_mb_per_worker:g}) exceeds "
+                f"worker_budget.total_ram_mb ({self.total_ram_mb:g})"
+            )
+        if problems:
+            raise ConfigError("; ".join(problems))
+        return self
+
+
 class ResourceConfig(BaseModel):
+    """Declared container limits (not host admission budgets; see :class:`WorkerBudgetConfig`)."""
+
     model_config = ConfigDict(extra="forbid")
 
     cpu_per_worker: float = Field(default=1.0, gt=0)
@@ -332,6 +419,9 @@ class RunConfig(BaseModel):
         try:
             super().__init__(**data)
         except ValidationError as exc:
+            budget_error = _worker_budget_error(exc)
+            if budget_error is not None:
+                raise ConfigError(budget_error) from exc
             _raise_guided_version(exc, _optimization_version_error(data.get("optimization")))
 
     @classmethod
@@ -339,6 +429,9 @@ class RunConfig(BaseModel):
         try:
             return super().model_validate(obj, *args, **kwargs)
         except ValidationError as exc:
+            budget_error = _worker_budget_error(exc)
+            if budget_error is not None:
+                raise ConfigError(budget_error) from exc
             payload = obj.get("optimization") if isinstance(obj, Mapping) else None
             _raise_guided_version(exc, _optimization_version_error(payload))
 
@@ -347,6 +440,7 @@ class RunConfig(BaseModel):
     verification: VerificationConfig = Field(default_factory=VerificationConfig)
     optimization: OptimizationConfig = Field(default_factory=OptimizationConfig)
     resources: ResourceConfig = Field(default_factory=ResourceConfig)
+    worker_budget: WorkerBudgetConfig = Field(default_factory=WorkerBudgetConfig)
 
     @field_validator("version")
     @classmethod
@@ -465,7 +559,14 @@ class RunConfig(BaseModel):
         return recorded
 
 
-KNOWN_TOP_LEVEL = {"version", "repository", "verification", "optimization", "resources"}
+KNOWN_TOP_LEVEL = {
+    "version",
+    "repository",
+    "verification",
+    "optimization",
+    "resources",
+    "worker_budget",
+}
 
 
 def load_config(path: str | os.PathLike[str] | None) -> RunConfig:
