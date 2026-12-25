@@ -16,7 +16,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -557,6 +557,26 @@ def allocate_worktree_path(
     return Path(work_root) / name
 
 
+class AllocationScope:
+    """Worktree paths handed out while one batch evaluation is in flight."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._paths: set[Path] = set()
+
+    def record(self, path: Path) -> None:
+        with self._lock:
+            self._paths.add(path)
+
+    def pending(self) -> tuple[Path, ...]:
+        with self._lock:
+            return tuple(sorted(self._paths))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._paths.clear()
+
+
 class WorktreeAllocator:
     """Hands out unique detached-worktree paths for one evaluation pipeline.
 
@@ -581,6 +601,25 @@ class WorktreeAllocator:
         self._seq = 0
         self._thread_workers: dict[int, str] = {}
         self._next_thread_worker = 0
+        self._scopes: list[AllocationScope] = []
+
+    @contextlib.contextmanager
+    def scope(self) -> Iterator[AllocationScope]:
+        """Track every path allocated inside this scope so a failed batch can remove them."""
+        scope = AllocationScope()
+        with self._lock:
+            self._scopes.append(scope)
+        try:
+            yield scope
+        finally:
+            with self._lock:
+                self._scopes.remove(scope)
+
+    def cleanup(self, scope: AllocationScope, repo: Path) -> None:
+        """Remove every path recorded in ``scope``, idempotently and in any creation state."""
+        for path in scope.pending():
+            remove_worktree(repo, path)
+        scope.clear()
 
     def current_worker_id(self) -> str:
         """Stable worker id for the calling thread, assigned lazily under a lock."""
@@ -612,7 +651,7 @@ class WorktreeAllocator:
             else self.current_worker_id()
         )
         resolved_attempt = sequence if attempt is None else attempt
-        return allocate_worktree_path(
+        path = allocate_worktree_path(
             self.work_root,
             self.run_id,
             resolved_worker,
@@ -621,6 +660,10 @@ class WorktreeAllocator:
             namespace=self.namespace,
             discriminator=discriminator,
         )
+        with self._lock:
+            for scope in self._scopes:
+                scope.record(path)
+        return path
 
 
 def create_worktree(repo: Path, base_sha: str, destination: Path) -> Path:
@@ -632,11 +675,14 @@ def create_worktree(repo: Path, base_sha: str, destination: Path) -> Path:
 
 
 def remove_worktree(repo: Path, destination: Path) -> None:
+    """Remove a worktree idempotently, whether it was fully created, half-created or absent."""
     with _WORKTREE_LOCK:
-        run_git(["worktree", "remove", "--force", str(destination)], repo, check=False)
-        if destination.exists():  # pragma: no cover - defensive
+        with contextlib.suppress(GitError, OSError):
+            run_git(["worktree", "remove", "--force", str(destination)], repo, check=False)
+        if destination.exists():
             shutil.rmtree(destination, ignore_errors=True)
-        run_git(["worktree", "prune"], repo, check=False)
+        with contextlib.suppress(GitError, OSError):
+            run_git(["worktree", "prune"], repo, check=False)
 
 
 def head_of(worktree: Path) -> str:
