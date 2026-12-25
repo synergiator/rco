@@ -27,6 +27,62 @@ Use Boolean x_i and maximize Σ x_i in CP-SAT. Support incompatibilities (x_a+x_
 5. Use Delta Debugging to minimize observed failures, update evidence, and learn hypotheses. Explore repair-by-inclusion as well as removal. Continue until proof or budget exhaustion.
 6. Cache evaluations and preserve the best verified candidate. Optional beam/local search variants are heuristics, never proof by themselves.
 
+## Deterministic scheduling, admission, accounting and cleanup
+
+**Bounded batches.** An independent evaluation level is never submitted whole. `evaluate_batches`
+(used by the exact sweep through `parallel_prefetch` and by beam expansions) deduplicates order
+keys with single-flight semantics, reserves budget for a chunk from the shared `BudgetLedger`
+*before* calling the batch evaluator, and truncates a chunk to the slots still available. Chunk
+size is bounded by `DEFAULT_BATCH_SIZE = 4` (beam), by `optimization.workers` (exact-mode level
+sweeps) or by the beam `batch_size`; results are aligned back to submission order by candidate
+identity in `_align_batch_outcomes`, and a substituted or duplicated candidate raises rather than
+becoming evidence. A batch already submitted is allowed to finish (bounded in-flight completion);
+neither the budget nor a deadline can cancel a call that has started. The adaptive stage loop
+still evaluates one candidate at a time because each result can change the next proposal.
+
+**Resource admission rules.** `rco.admission.admit` is a pure controller over declared
+`worker_budget` limits (`worker_cap`, `total_cpu`, `total_ram_mb`, `disk_budget_mb`) and
+per-worker requests (`cpu_per_worker`, `ram_mb_per_worker`, and a derived per-worker disk share
+`disk_budget_mb / worker_cap`). Validation is fail-fast at configuration load (`ConfigError`);
+per request slot an impossible request raises `AdmissionError`, and an otherwise valid request
+that does not fit the remaining cap or totals is skipped without blocking later fitting requests.
+Container resource limits under `resources.*` are independent of host admission budgets. The
+batch scheduler enforces admission per worker: `BatchEvaluator` wraps each worker's evaluation
+in `AdmissionGate.admitted(worker_id)`, which blocks on a condition variable until
+`rco.admission.admit` accepts the request alongside the active ones, and releases the slot on
+completion. Concurrency is therefore bounded by both `optimization.workers` (the worker pool)
+and the declared `worker_budget` (`worker_cap`, CPU, RAM, disk). `tests/test_admission.py` pins
+the pure controller and `tests/test_stats_concurrency.py` pins the gate-to-batch wiring.
+
+**Recorded metrics.** Logical evaluations (`evaluations`/`candidate_evaluations`, including cache
+hits and checkpoint replays), physical calls (`physical_evaluations`/`physical_calls`), cache
+hits, replayed evaluations, test executions, Git merges and elapsed seconds are recorded
+separately; the invariant `logical = physical + cache_hits + replayed` holds and is reported.
+Concurrency accounting in the report exposes the configured worker cap (`worker_cap` in
+`accounting`, from `worker_budget.worker_cap`), the measured `peak_concurrency`/`peak_workers`
+(high-water mark of concurrently admitted physical candidate evaluations), `worker_utilisation`
+(peak active workers divided by `worker_cap`), and the CPU/RAM/disk utilisation peaks
+(`cpu_utilisation`, `ram_utilisation`, `disk_utilisation`, `peak_cpu`, `peak_ram_mb`,
+`peak_disk_mb`), all recorded by `EvaluatorStats.record_concurrency` under a lock so concurrent
+workers cannot lose counts. `render_markdown` reports the concurrency row as
+`peak <n> of <worker_cap> workers (worker ..%, CPU ..%, RAM ..%, disk ..%)`.
+
+**Cleanup semantics.** Every worktree allocation is scoped. If a batch raises or is cancelled,
+`BatchEvaluator.map` cancels pending futures, waits for running ones to stop and runs
+`WorktreeAllocator.cleanup` over the scope, removing every recorded worktree idempotently; a
+failed or cancelled `run_optimize` also discards the disposable work root and persists progress
+atomically. Worker worktree paths are keyed by run, worker, attempt, kind and discriminator, so
+concurrent workers never share a checkout.
+
+**Worker-count caveat.** The batch frontier is a function of the configured batch bound. Changing
+`optimization.workers` (or `batch_size`) changes chunk boundaries, which can change which
+candidates are submitted before a stopping point (a PASS, budget exhaustion or deadline) and
+therefore the observed frontier and accounting. Determinism is guaranteed for a fixed schedule
+and configuration, including under out-of-order completion
+(`tests/test_parallel_scheduler.py`, alongside the admission/accounting tests in
+`tests/test_stats_concurrency.py`); never claim cross-worker equivalence without a test that
+compares the specific configurations.
+
 ## Interaction graph
 
 A deterministic, sparse PR interaction graph (`rco.interaction`) supplies ranking and proposal
