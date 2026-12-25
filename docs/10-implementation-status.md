@@ -158,8 +158,27 @@ and weight, not by file count. The graph is heuristic: it proposes orders and fe
 **Determinism.** Candidate generation is seeded; evaluation batches are level-synchronous and
 results are consumed in submission order, so worker completion order cannot change a decision.
 Parallelism is confined to bounded evaluation batches (beam levels and exact-mode sweeps) at
-deterministic barriers; duplicate order keys are single-flighted and budget is reserved before
-submission, so the batched path matches the synchronous one.
+deterministic barriers: chunks are bounded by `DEFAULT_BATCH_SIZE = 4`,
+`optimization.workers` or the beam `batch_size`, truncated to the remaining budget, and aligned
+back to submission order by candidate identity (a substituted candidate raises). Duplicate order
+keys are single-flighted, budget is reserved before submission, and a batch already submitted is
+allowed to finish (bounded in-flight completion). `tests/test_parallel_scheduler.py` pins these
+properties with an injected out-of-order completion seam and shows identical results, verdicts
+and accounting for a fixed schedule. Resource admission rules are declared by
+`worker_budget`/`resources.*` and implemented by the standalone `rco.admission.admit` controller
+(request order, per-request `AdmissionError`, skip non-fitting valid requests, container limits
+independent of host budgets); `BatchEvaluator` wires it into every worker through
+`AdmissionGate.admitted`, so concurrency is bounded by both the worker pool
+(`optimization.workers`) and the declared `worker_budget` (`worker_cap`, total/per-worker CPU,
+RAM and disk). Recorded accounting separates logical evaluations, physical calls, cache hits and
+replays, plus the configured worker cap (`worker_cap`), measured
+`peak_concurrency`/`peak_workers`, `worker_utilisation` and CPU/RAM/disk utilisation peaks;
+`tests/test_stats_concurrency.py` pins the admission gate and the reported metrics. Failed or
+cancelled batches cancel pending futures, wait for running ones and remove every scoped worktree
+idempotently; a failed run discards its disposable work root. **Worker-count caveat:** varying
+`optimization.workers` changes batch boundaries and can change which candidates are submitted
+before a stop, so the batch frontier may differ; cross-worker equivalence must be tested, never
+assumed.
 
 **Exact mode** is the independent reference implementation: full enumeration over
 `2**K` subsets, cardinality descending, guarded by `optimization.exhaustive_limit`. It is used
@@ -317,7 +336,9 @@ contains a freshly verified candidate.
 9. **Parallelism is limited to independent evaluation batches.** Beam levels and exact-mode
    sweeps submit capped batches of independent proposals, but the adaptive stage loop still
    evaluates one candidate at a time because each result can change the next proposal. The demo's
-   permutation runs are the slowest for this reason.
+   permutation runs are the slowest for this reason. Because chunk size follows
+   `optimization.workers`, varying worker counts can change the batch frontier; determinism is
+   claimed only for a fixed schedule/configuration (`tests/test_parallel_scheduler.py`).
 10. **`resume` continues a search; it does not restart one.** A budget-exhausted adaptive run
     persists its search progress (evaluations spent, phase, bounds, and the observation list) and
     `resume` replays the recorded observations instead of paying for them again. Progress is
