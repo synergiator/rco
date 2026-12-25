@@ -9,6 +9,7 @@ optimum would silently hide feasible release candidates. Ground truth comes from
 from __future__ import annotations
 
 import itertools
+import math
 
 import pytest
 
@@ -17,11 +18,17 @@ from rco.config import BoundSource, RunConfig
 from rco.models import Candidate, Evaluation, Outcome, PullRequest, Snapshot, Status
 from rco.optimization import (
     BoundAssessment,
+    BudgetLedger,
     Relations,
+    SearchResult,
     adaptive_search,
     compute_bound,
+    evaluate_subset,
     exhaustive_search,
     independent_set_upper_bound,
+    iter_permutations_of,
+    order_candidates,
+    permutations_of,
 )
 from rco.runner import run_optimize
 from rco.solver import (
@@ -873,6 +880,125 @@ def test_proposal_tabu_is_never_reported_as_certified():
 
 
 # --------------------------------------------------------------------------------------
+# Lazy bounded permutation enumeration and order-space scope
+# --------------------------------------------------------------------------------------
+
+
+def test_permutation_generation_is_lazy_and_stops_at_budget():
+    ids = [str(index) for index in range(1, 9)]
+    orders = iter_permutations_of(ids, 3, seed=11, max_size=2)
+    produced = [next(orders), next(orders), next(orders)]
+    assert len(set(produced)) == len(produced) == 3
+    with pytest.raises(StopIteration):
+        next(orders)
+
+
+def test_generated_permutations_are_unique_and_bounded_by_order_space():
+    ids = ["1", "2", "3"]
+    orders = permutations_of(ids, 100, seed=7, max_size=1)
+    assert len(orders) == math.factorial(len(ids)) == 6
+    assert len(set(orders)) == len(orders)
+    assert orders[0] == ("1", "2", "3")
+    assert orders[1] == ("3", "2", "1")
+
+
+def test_evaluate_subset_stops_lazily_at_the_evaluation_budget_and_reports_scope():
+    ids = ["1", "2", "3", "4", "5"]
+    snapshot = make_snapshot(ids)
+    config = solver_config("permutation", max_permutations_per_subset=1000)
+    result = SearchResult(status=Status.UNKNOWN, upper_bound=len(ids))
+    calls: list[tuple[str, ...]] = []
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        calls.append(order)
+        return Evaluation(
+            candidate=Candidate(order), outcome=Outcome.TEST_FAILURE, duration_ms=0
+        )
+
+    evaluate_subset(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        relations=Relations(),
+        evaluate=evaluate,
+        result=result,
+        ledger=BudgetLedger(limit=2, sink=result),
+    )
+    assert len(calls) == 2
+    assert len(set(calls)) == 2
+    assert result.attempted_orders == 2
+    assert result.theoretical_orders == math.factorial(len(ids))
+    assert result.truncated is True
+    assert result.order_space["attempted"] == 2
+    assert result.order_space["theoretical"] == math.factorial(len(ids))
+    assert result.order_space["truncated"] is True
+
+
+def test_permutation_search_above_size_guard_completes_without_factorial_blowup():
+    ids = [str(index) for index in range(1, 13)]
+    snapshot = make_snapshot(ids)
+    oracle = FamilyOracle(set())
+    config = solver_config(
+        "permutation",
+        max_permutations_per_subset=4,
+        max_evaluations=4,
+        max_permutation_size=3,
+        solver={"enabled": False},
+    )
+    result = adaptive_search(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        evaluate=oracle,
+        relations=Relations(),
+    )
+    assert len(oracle.calls) == 4
+    assert len(set(oracle.calls)) == 4
+    assert result.evaluations == 4
+    assert result.attempted_orders == 4
+    assert result.theoretical_orders == math.factorial(len(ids))
+    assert result.truncated is True
+    assert result.order_space.to_dict() == {
+        "attempted": 4,
+        "theoretical": math.factorial(len(ids)),
+        "truncated": True,
+    }
+
+
+def test_canonical_mode_semantics_and_scope_are_unchanged():
+    ids = ["1", "2", "3"]
+    snapshot = make_snapshot(ids)
+    config = solver_config("canonical")
+    assert order_candidates(snapshot.canonical_ids, snapshot, config, Relations()) == [
+        ("1", "2", "3")
+    ]
+    result = SearchResult(status=Status.UNKNOWN, upper_bound=len(ids))
+    calls: list[tuple[str, ...]] = []
+
+    def evaluate(order: tuple[str, ...]) -> Evaluation:
+        calls.append(order)
+        return Evaluation(
+            candidate=Candidate(order), outcome=Outcome.TEST_FAILURE, duration_ms=0
+        )
+
+    evaluate_subset(
+        snapshot.canonical_ids,
+        snapshot=snapshot,
+        config=config,
+        relations=Relations(),
+        evaluate=evaluate,
+        result=result,
+        ledger=BudgetLedger(limit=10, sink=result),
+    )
+    assert calls == [("1", "2", "3")]
+    assert result.order_space.to_dict() == {
+        "attempted": 1,
+        "theoretical": 1,
+        "truncated": False,
+    }
+
+
+# --------------------------------------------------------------------------------------
 # Report provenance
 # --------------------------------------------------------------------------------------
 
@@ -969,6 +1095,11 @@ def test_uncertified_bound_is_labelled_an_estimate(repo_factory, tmp_path):
     rendered = render_markdown(report)
     assert "estimated gap" in rendered
     assert "not a proof" in rendered  # the row must say so, not just a number
+    order_space = report["search"]["order_space"]
+    assert set(order_space) == {"attempted", "theoretical", "truncated"}
+    assert report["search"]["attempted_orders"] == order_space["attempted"]
+    assert report["search"]["theoretical_orders"] == order_space["theoretical"]
+    assert report["search"]["order_space_truncated"] == order_space["truncated"]
 
 
 def test_certifying_bound_renders_no_estimate_row(repo_factory, tmp_path):

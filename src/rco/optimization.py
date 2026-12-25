@@ -11,8 +11,9 @@ is testable against an in-memory oracle.
 from __future__ import annotations
 
 import itertools
+import math
 import random
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -532,6 +533,44 @@ class SolveVerifyLearnState:
 
 
 @dataclass(slots=True)
+class OrderSpaceScope:
+    """Attempted-versus-theoretical order-space coverage for the explored subset.
+
+    ``theoretical`` is the size of the order space the policy declares for the largest
+    explored subset (``n!`` under permutation ordering, one canonical order otherwise).
+    ``attempted`` is how many distinct orders of that subset were actually generated for
+    evaluation. ``truncated`` is true when any explored subset was not fully covered.
+    """
+
+    attempted: int = 0
+    theoretical: int = 0
+    truncated: bool = False
+
+    def record(self, attempted: int, theoretical: int) -> None:
+        if attempted < theoretical:
+            self.truncated = True
+        if (theoretical, attempted) > (self.theoretical, self.attempted):
+            self.attempted = attempted
+            self.theoretical = theoretical
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempted": self.attempted,
+            "theoretical": self.theoretical,
+            "truncated": self.truncated,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.to_dict()
+
+
+@dataclass(slots=True)
 class SearchResult:
     status: Status
     incumbent: Evaluation | None = None
@@ -562,6 +601,32 @@ class SearchResult:
     witnesses: list[Evaluation] = field(default_factory=list)
     #: Heuristic interaction-graph summary (RCO-19). Never proof evidence.
     interaction_graph: dict[str, Any] = field(default_factory=dict)
+    #: Attempted and theoretical order-space scope for the explored subset.
+    order_space: OrderSpaceScope = field(default_factory=OrderSpaceScope)
+
+    @property
+    def attempted_orders(self) -> int:
+        return self.order_space.attempted
+
+    @property
+    def theoretical_orders(self) -> int:
+        return self.order_space.theoretical
+
+    @property
+    def order_space_attempted(self) -> int:
+        return self.order_space.attempted
+
+    @property
+    def order_space_theoretical(self) -> int:
+        return self.order_space.theoretical
+
+    @property
+    def order_space_truncated(self) -> bool:
+        return self.order_space.truncated
+
+    @property
+    def truncated(self) -> bool:
+        return self.order_space.truncated
 
     def note_witness(self, evaluation: Evaluation) -> None:
         """Record a passing observation once, by ordered identity."""
@@ -641,37 +706,79 @@ class SearchResult:
 # --------------------------------------------------------------------------------------
 
 
-def permutations_of(
-    ids: Sequence[str], budget: int, seed: int, max_size: int = 6
-) -> list[tuple[str, ...]]:
-    """Deterministic list of orderings to try for one subset.
+def iter_permutations_of(
+    ids: Sequence[str], budget: int, seed: int, max_size: int | None = None
+) -> Iterator[tuple[str, ...]]:
+    """Lazily yield unique orderings to try for one subset, stopping at ``budget``.
 
     Order: canonical, then reversed canonical, then seeded random samples. The reversal is not
     cosmetic — under the ``incremental`` policy the prefix chain decides feasibility, and
     "producer before consumer" is frequently the reverse of canonical order (PR numbers do not
     encode dependencies).
 
-    Permuting a large subset is factorial, so the guard ``max_size`` keeps the canonical order
-    only when the subset is too large to permute within the declared guard.
+    Sampling uses a local seeded generator and a ``seen`` set, so it never materialises the
+    factorial order space. ``max_size`` is accepted for backwards compatibility only: a large
+    subset is sampled lazily up to the configured budget instead of silently degrading to
+    canonical-only.
     """
+    del max_size
     base = tuple(ids)
-    orders: list[tuple[str, ...]] = [base]
-    if budget <= 1 or len(ids) <= 1 or len(ids) > max_size:
-        return orders
+    if budget <= 0:
+        return
+    yield base
+    if budget <= 1 or len(base) <= 1:
+        return
 
     reversed_order = tuple(reversed(base))
-    if len(orders) < budget:
-        orders.append(reversed_order)
+    seen = {base}
+    produced = 1
+    if reversed_order not in seen:
+        seen.add(reversed_order)
+        produced += 1
+        yield reversed_order
+    if produced >= budget:
+        return
 
-    pool = sorted({order for order in itertools.permutations(ids)} - set(orders))
-    if budget - len(orders) >= len(pool):
-        orders.extend(pool)
-        return orders[:budget]
-    if pool:
-        rng = random.Random(f"{seed}:{'|'.join(ids)}")
-        sampled = sorted(rng.sample(pool, budget - len(orders)))
-        orders.extend(sampled)
-    return orders[:budget]
+    total = math.factorial(len(base))
+    rng = random.Random(f"{seed}:{'|'.join(base)}")
+    while produced < budget and len(seen) < total:
+        shuffled = list(base)
+        rng.shuffle(shuffled)
+        order = tuple(shuffled)
+        if order in seen:
+            continue
+        seen.add(order)
+        produced += 1
+        yield order
+
+
+def permutations_of(
+    ids: Sequence[str], budget: int, seed: int, max_size: int | None = None
+) -> list[tuple[str, ...]]:
+    """Deterministic bounded list of orderings to try for one subset."""
+    return list(iter_permutations_of(ids, budget, seed, max_size))
+
+
+def iter_order_candidates(
+    ids: Sequence[str],
+    snapshot: Snapshot,
+    config: RunConfig,
+    relations: Relations,
+) -> Iterator[tuple[str, ...]]:
+    """Lazily yield admissible ordered candidates under the declared ordering policy."""
+    canonical = snapshot.canonical(ids)
+    if config.optimization.ordering is OrderingPolicy.CANONICAL:
+        if relations.admissible(canonical):
+            yield canonical
+        return
+    for order in iter_permutations_of(
+        canonical,
+        config.optimization.max_permutations_per_subset,
+        config.optimization.seed,
+        config.optimization.max_permutation_size,
+    ):
+        if relations.admissible(order):
+            yield order
 
 
 def order_candidates(
@@ -680,21 +787,21 @@ def order_candidates(
     config: RunConfig,
     relations: Relations,
 ) -> list[tuple[str, ...]]:
-    """All ordered candidates for a subset under the declared ordering policy."""
-    canonical = snapshot.canonical(ids)
+    """Bounded ordered candidates for a subset under the declared ordering policy."""
+    return list(iter_order_candidates(ids, snapshot, config, relations))
+
+
+def _theoretical_order_space(
+    ids: Sequence[str],
+    snapshot: Snapshot,
+    config: RunConfig,
+    relations: Relations,
+) -> int:
+    if not ids:
+        return 0
     if config.optimization.ordering is OrderingPolicy.CANONICAL:
-        return [canonical] if relations.admissible(canonical) else []
-    unadmissible = [
-        order
-        for order in permutations_of(
-            canonical,
-            config.optimization.max_permutations_per_subset,
-            config.optimization.seed,
-            config.optimization.max_permutation_size,
-        )
-        if relations.admissible(order)
-    ]
-    return unadmissible
+        return 1 if relations.admissible(snapshot.canonical(ids)) else 0
+    return math.factorial(len(ids))
 
 
 def evaluate_subset(
@@ -719,14 +826,22 @@ def evaluate_subset(
     """
     ledger = ledger or BudgetLedger(sink=result)
     last: Evaluation | None = None
-    for candidate in order_candidates(subset, snapshot, config, relations):
-        if ledger.exhausted():
+    attempted = 0
+    orders = iter_order_candidates(subset, snapshot, config, relations)
+    while not ledger.exhausted():
+        try:
+            candidate = next(orders)
+        except StopIteration:
             break
         last = ledger.submit(evaluate, candidate)
         if last is None:
             break
+        attempted += 1
         if last.passed:
             break
+    result.order_space.record(
+        attempted, _theoretical_order_space(subset, snapshot, config, relations)
+    )
     return last
 
 
@@ -764,10 +879,19 @@ def greedy_prefix_search(
             continue
         trial = [*accepted, pr_id]
         candidates = order_candidates(trial, snapshot, config, relations)
+        attempted = 0
         if not candidates:
+            result.order_space.record(
+                0, _theoretical_order_space(trial, snapshot, config, relations)
+            )
             continue
         evaluation = ledger.submit(evaluate, candidates[0])
-        if evaluation is None:
+        if evaluation is not None:
+            attempted += 1
+        else:
+            result.order_space.record(
+                attempted, _theoretical_order_space(trial, snapshot, config, relations)
+            )
             break
         for extra in candidates[1:]:
             if evaluation.passed or ledger.exhausted():
@@ -777,7 +901,11 @@ def greedy_prefix_search(
             next_evaluation = ledger.submit(evaluate, extra)
             if next_evaluation is None:
                 break
+            attempted += 1
             evaluation = next_evaluation
+        result.order_space.record(
+            attempted, _theoretical_order_space(trial, snapshot, config, relations)
+        )
         if evaluation.passed:
             accepted = list(evaluation.candidate.ordered_ids)
             result.adopt(evaluation)
@@ -977,7 +1105,12 @@ def exhaustive_search(
                 continue
             # Under permutation ordering every explored order of the subset is a distinct
             # candidate; under canonical ordering there is exactly one.
-            level.extend(order_candidates(subset, snapshot, config, relations))
+            candidates = order_candidates(subset, snapshot, config, relations)
+            level.extend(candidates)
+            result.order_space.record(
+                len(candidates),
+                _theoretical_order_space(subset, snapshot, config, relations),
+            )
         if not level:
             continue
         # Level-synchronous: the level is evaluated as one ordered batch, truncated to what the
