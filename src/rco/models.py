@@ -183,6 +183,51 @@ class Snapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class PrefixState:
+    """Immutable identity of one successful integration prefix (never a worktree/artifact)."""
+
+    key: str
+    snapshot_digest: str = ""
+    base_sha: str = ""
+    ordered_ids: tuple[str, ...] = ()
+    ordered_heads: tuple[str, ...] = ()
+    commit: str = ""
+    tree: str = ""
+    step: int = 0
+    git_version: str = ""
+    integration_semantics: dict[str, Any] = field(default_factory=dict)
+    repo_path: str = ""
+    created_at: str = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key, "snapshot_digest": self.snapshot_digest,
+            "base_sha": self.base_sha, "ordered_ids": list(self.ordered_ids),
+            "ordered_heads": list(self.ordered_heads), "commit": self.commit,
+            "tree": self.tree, "step": self.step, "git_version": self.git_version,
+            "integration_semantics": self.integration_semantics,
+            "repo_path": self.repo_path, "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> PrefixState:
+        return cls(
+            key=str(payload["key"]),
+            snapshot_digest=str(payload.get("snapshot_digest", "")),
+            base_sha=str(payload.get("base_sha", "")),
+            ordered_ids=tuple(payload.get("ordered_ids", ())),
+            ordered_heads=tuple(payload.get("ordered_heads", ())),
+            commit=str(payload.get("commit", "")),
+            tree=str(payload.get("tree", "")),
+            step=int(payload.get("step", 0)),
+            git_version=str(payload.get("git_version", "")),
+            integration_semantics=dict(payload.get("integration_semantics", {})),
+            repo_path=str(payload.get("repo_path", "")),
+            created_at=str(payload.get("created_at", utc_now())),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class Candidate:
     """An ordered sequence of PR identities."""
 

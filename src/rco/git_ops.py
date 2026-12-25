@@ -16,7 +16,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -176,8 +176,11 @@ def run_git(
     return completed
 
 
-def git_version() -> str:
-    return run_git(["--version"], Path.cwd()).stdout.strip()
+def git_version(path: str | Path | None = None) -> str:
+    return run_git(["--version"], Path.cwd() if path is None else path).stdout.strip()
+
+
+_query_git_version = git_version
 
 
 def repo_identity(path: str | Path) -> str:
@@ -888,6 +891,108 @@ def export_ref(repo: Path, name: str, commit: str) -> str:
         f"cannot create export ref {full} at {resolved}: "
         f"{(created.stderr or created.stdout).strip()}"
     )
+
+
+#: Ordered-prefix refs live in their own local namespace; nothing here is ever pushed.
+PREFIX_REF_PREFIX = "refs/rco/prefix"
+
+DEFAULT_INTEGRATION_SEMANTICS = {
+    "merge_strategy": "no-ff",
+    "merge_options": ["--no-ff"],
+    "merge_autoedit": False,
+    "commit_message": "rco: integrate {pr_id} ({head12})",
+    "fixed_ident": dict(FIXED_IDENT),
+}
+
+
+def _normalise_heads(heads: Any) -> list[str]:
+    items = heads.values() if isinstance(heads, Mapping) else heads
+    result: list[str] = []
+    for item in items:
+        if isinstance(item, Mapping):
+            item = item.get("sha") or item.get("head_sha") or ""
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            item = item[1] if re.fullmatch(r"[0-9a-f]{7,64}", str(item[1])) else item[0]
+        result.append(str(getattr(item, "sha", item)))
+    return result
+
+
+def prefix_key(
+    snapshot_digest: str = "",
+    ordered_heads: Any = (),
+    *,
+    base_sha: str = "",
+    git_version: str | None = None,
+    integration_semantics: Mapping[str, Any] | None = None,
+    repo: str | Path | None = None,
+) -> str:
+    """Content-addressed, order-sensitive key over snapshot, ordered heads, Git and semantics."""
+    version = git_version if git_version is not None else _query_git_version(repo)
+    return digest({
+        "schema": 1,
+        "snapshot_digest": str(snapshot_digest or ""),
+        "base_sha": str(base_sha or ""),
+        "ordered_heads": _normalise_heads(ordered_heads),
+        "git_version": str(version),
+        "integration_semantics": {
+            **DEFAULT_INTEGRATION_SEMANTICS, **dict(integration_semantics or {})
+        },
+    })
+
+
+def object_exists(repo: str | Path, sha: str, kind: str | None = None) -> bool:
+    if not sha:
+        return False
+    spec = f"{sha}^{{{kind}}}" if kind else sha
+    return run_git(["cat-file", "-e", spec], repo, check=False).returncode == 0
+
+
+def commit_exists(repo: str | Path, commit: str) -> bool:
+    return object_exists(repo, commit, "commit")
+
+
+def tree_exists(repo: str | Path, tree: str) -> bool:
+    return object_exists(repo, tree, "tree")
+
+
+def prefix_ref_name(key: str) -> str:
+    if key.startswith("refs/") and not key.startswith(f"{PREFIX_REF_PREFIX}/"):
+        raise GitError(f"prefix ref must live under {PREFIX_REF_PREFIX}/: {key}")
+    return key if key.startswith("refs/") else f"{PREFIX_REF_PREFIX}/{key}"
+
+
+def export_prefix_ref(repo: str | Path, key: str, commit: str) -> str:
+    return export_ref(Path(repo), prefix_ref_name(key), commit)
+
+
+def list_prefix_refs(repo: str | Path) -> list[tuple[str, str]]:
+    done = run_git(
+        ["for-each-ref", "--format=%(refname)%09%(objectname)", f"{PREFIX_REF_PREFIX}/*"],
+        repo, check=False,
+    )
+    entries = [line.partition("\t") for line in done.stdout.splitlines() if line.strip()]
+    return sorted((name.strip(), sha.strip()) for name, _, sha in entries)
+
+
+def gc_prefix_refs(
+    repo: str | Path,
+    live_keys: Iterable[str] = (),
+    max_delete: int = 100,
+    *,
+    live_refs: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Bounded compare-and-delete GC; live keys/refs and concurrent writes are never removed."""
+    bound = max(0, int(max_delete))
+    protected = {prefix_ref_name(str(item)) for item in (*live_keys, *live_refs)}
+    deleted: list[str] = []
+    for ref, sha in list_prefix_refs(repo):
+        if len(deleted) >= bound:
+            break
+        if ref in protected:
+            continue
+        if run_git(["update-ref", "-d", ref, sha], repo, check=False).returncode == 0:
+            deleted.append(ref)
+    return tuple(deleted)
 
 
 def export_bundle(repo: Path, destination: Path, ref: str) -> Path:
