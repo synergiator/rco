@@ -38,6 +38,14 @@ feasible superset and never enter the bound. Missing metadata (no changed files,
 unavailable Git facts) is explicit, and fanout/edge caps bound work on large queues. See
 [`11-decisions.md`](11-decisions.md) ADR-025.
 
+## Guided ordering
+
+`optimization.ordering: guided` enables the versioned `optimization.guided_order` policy
+(version 1; default stays canonical). It emits at most `guided_order.max_candidates` unique
+orders: canonical first, reverse only when no declared `depends_on` is violated, then stable
+topological orders honouring declared dependencies. Ancestry and interaction evidence only ranks
+tie-breaks. Declared cycles raise `ConfigError` naming their members.
+
 ## Non-monotonicity and no-goods
 
 Examples: `{A,B}` fails but `{A,B,C}` passes; `{A}` and `{B}` fail but `{A,B}` passes. A minimized observed failing set is not a universally incompatible group. A conclusive failure under canonical ordering can exclude only the tested assignment by default:
