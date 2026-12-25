@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import itertools
 import shutil
 import subprocess
 import threading
@@ -16,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from rco import git_ops
-from rco.config import RunConfig, VerificationPolicy
+from rco.admission import Budgets, WorkerRequest, admit
+from rco.config import RunConfig, VerificationPolicy, WorkerBudgetConfig
 from rco.errors import CheckpointError, RunError
 from rco.git_ops import WorktreeAllocator
 from rco.models import (
@@ -36,6 +38,10 @@ from rco.verification import BackendUnavailable, Verifier, untrusted_local_refus
 REPORT_SCHEMA_VERSION = 2
 
 
+def _utilisation(used: float, budget: float) -> float:
+    return used / budget if budget > 0 else 0.0
+
+
 @dataclass(slots=True)
 class EvaluatorStats:
     logical_evaluations: int = 0
@@ -44,6 +50,14 @@ class EvaluatorStats:
     test_executions: int = 0
     git_merges: int = 0
     durations_ms: list[int] = field(default_factory=list)
+    peak_concurrency: int = 0
+    peak_cpu: float = 0.0
+    peak_ram_mb: float = 0.0
+    peak_disk_mb: float = 0.0
+    peak_worker_utilisation: float = 0.0
+    peak_cpu_utilisation: float = 0.0
+    peak_ram_utilisation: float = 0.0
+    peak_disk_utilisation: float = 0.0
     _lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )
@@ -55,6 +69,60 @@ class EvaluatorStats:
     @property
     def physical_evaluations(self) -> int:
         return self.physical_calls
+
+    @property
+    def peak_workers(self) -> int:
+        return self.peak_concurrency
+
+    @property
+    def worker_utilisation(self) -> float:
+        return self.peak_worker_utilisation
+
+    @property
+    def cpu_utilisation(self) -> float:
+        return self.peak_cpu_utilisation
+
+    @property
+    def ram_utilisation(self) -> float:
+        return self.peak_ram_utilisation
+
+    @property
+    def disk_utilisation(self) -> float:
+        return self.peak_disk_utilisation
+
+    def record_concurrency(
+        self,
+        *,
+        active: int,
+        worker_cap: int,
+        cpu: float,
+        ram_mb: float,
+        disk_mb: float,
+        cpu_budget: float,
+        ram_budget_mb: float,
+        disk_budget_mb: float,
+    ) -> None:
+        cpu_utilisation = _utilisation(cpu, cpu_budget)
+        ram_utilisation = _utilisation(ram_mb, ram_budget_mb)
+        disk_utilisation = _utilisation(disk_mb, disk_budget_mb)
+        worker_utilisation = _utilisation(active, worker_cap)
+        with self._lock:
+            self.peak_concurrency = max(self.peak_concurrency, active)
+            self.peak_cpu = max(self.peak_cpu, cpu)
+            self.peak_ram_mb = max(self.peak_ram_mb, ram_mb)
+            self.peak_disk_mb = max(self.peak_disk_mb, disk_mb)
+            self.peak_worker_utilisation = max(
+                self.peak_worker_utilisation, worker_utilisation
+            )
+            self.peak_cpu_utilisation = max(
+                self.peak_cpu_utilisation, cpu_utilisation
+            )
+            self.peak_ram_utilisation = max(
+                self.peak_ram_utilisation, ram_utilisation
+            )
+            self.peak_disk_utilisation = max(
+                self.peak_disk_utilisation, disk_utilisation
+            )
 
     def record_logical(self, count: int = 1) -> None:
         with self._lock:
@@ -424,6 +492,60 @@ class CandidateEvaluator:
         )
 
 
+class AdmissionGate:
+    """Thread-safe admission gate backed by the pure admission controller.
+
+    A worker is admitted only if :func:`rco.admission.admit` accepts its request alongside the
+    currently active requests, and it releases its slot when the evaluation completes. The gate
+    never reads host resources; it enforces the declared worker budget from ``RunConfig``.
+    """
+
+    def __init__(
+        self, worker_budget: WorkerBudgetConfig, stats: EvaluatorStats
+    ) -> None:
+        self.stats = stats
+        self.budgets = Budgets(
+            worker_cap=worker_budget.worker_cap,
+            total_cpu=worker_budget.total_cpu,
+            total_ram_mb=worker_budget.total_ram_mb,
+            total_disk_mb=worker_budget.disk_budget_mb,
+        )
+        self._template = {
+            "cpu": worker_budget.cpu_per_worker,
+            "ram_mb": worker_budget.ram_mb_per_worker,
+            "disk_mb": worker_budget.disk_budget_mb / worker_budget.worker_cap,
+        }
+        self._active: dict[str, WorkerRequest] = {}
+        self._condition = threading.Condition()
+
+    @contextmanager
+    def admitted(self, worker_id: str) -> Iterator[None]:
+        request = WorkerRequest(worker_id=worker_id, **self._template)
+        with self._condition:
+            while True:
+                active = tuple(self._active.values())
+                if request in admit(self.budgets, (*active, request)):
+                    self._active[worker_id] = request
+                    self.stats.record_concurrency(
+                        active=len(self._active),
+                        worker_cap=self.budgets.worker_cap,
+                        cpu=sum(item.cpu for item in self._active.values()),
+                        ram_mb=sum(item.ram_mb for item in self._active.values()),
+                        disk_mb=sum(item.disk_mb for item in self._active.values()),
+                        cpu_budget=self.budgets.total_cpu,
+                        ram_budget_mb=self.budgets.total_ram_mb,
+                        disk_budget_mb=self.budgets.total_disk_mb,
+                    )
+                    break
+                self._condition.wait()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._active.pop(worker_id, None)
+                self._condition.notify_all()
+
+
 class BatchEvaluator:
     """Deterministic batch wrapper.
 
@@ -431,12 +553,35 @@ class BatchEvaluator:
     order, so worker completion order can never influence search decisions.
     """
 
-    def __init__(self, inner: CandidateEvaluator, workers: int) -> None:
+    def __init__(
+        self,
+        inner: CandidateEvaluator,
+        workers: int,
+        *,
+        worker_budget: WorkerBudgetConfig | None = None,
+    ) -> None:
         self.inner = inner
         self.workers = max(1, workers)
+        config = getattr(inner, "config", None)
+        if worker_budget is None:
+            worker_budget = (
+                config.worker_budget
+                if config is not None and hasattr(config, "worker_budget")
+                else RunConfig().worker_budget
+            )
+        stats = getattr(inner, "stats", None)
+        self.gate = AdmissionGate(
+            worker_budget, stats if stats is not None else EvaluatorStats()
+        )
+        self._worker_ids = itertools.count()
 
     def __call__(self, candidate: tuple[str, ...]) -> Evaluation:
-        return self.inner(candidate)
+        with self.gate.admitted(f"worker-{next(self._worker_ids)}"):
+            return self.inner(candidate)
+
+    def _run_admitted(self, worker_id: str, item: tuple[str, ...]) -> Evaluation:
+        with self.gate.admitted(worker_id):
+            return self.inner(item)
 
     def map(self, candidates: list[tuple[str, ...]]) -> list[Evaluation]:
         # Single-flight: an order key appears at most once in flight, however many submitted
@@ -450,12 +595,21 @@ class BatchEvaluator:
         with self.inner._allocator.scope() as scope:
             try:
                 if self.workers == 1 or len(unique) <= 1:
-                    evaluated = {item: self.inner(item) for item in unique}
+                    evaluated = {
+                        item: self._run_admitted(f"worker-{next(self._worker_ids)}", item)
+                        for item in unique
+                    }
                 else:
                     pool = ThreadPoolExecutor(max_workers=self.workers)
                     futures: dict = {}
                     try:
-                        futures = {item: pool.submit(self.inner, item) for item in unique}
+                        submissions = [
+                            (item, f"worker-{next(self._worker_ids)}") for item in unique
+                        ]
+                        futures = {
+                            item: pool.submit(self._run_admitted, worker_id, item)
+                            for item, worker_id in submissions
+                        }
                         evaluated = {
                             item: future.result() for item, future in futures.items()
                         }
@@ -629,6 +783,24 @@ def build_report(
             "test_executions": evaluator_stats.test_executions,
             "git_merges": evaluator_stats.git_merges,
             "elapsed_seconds": round(elapsed_seconds, 3),
+            "worker_cap": config.worker_budget.worker_cap,
+            "peak_concurrency": getattr(evaluator_stats, "peak_concurrency", 0),
+            "peak_workers": getattr(evaluator_stats, "peak_concurrency", 0),
+            "worker_utilisation": round(
+                getattr(evaluator_stats, "peak_worker_utilisation", 0.0), 4
+            ),
+            "cpu_utilisation": round(
+                getattr(evaluator_stats, "peak_cpu_utilisation", 0.0), 4
+            ),
+            "ram_utilisation": round(
+                getattr(evaluator_stats, "peak_ram_utilisation", 0.0), 4
+            ),
+            "disk_utilisation": round(
+                getattr(evaluator_stats, "peak_disk_utilisation", 0.0), 4
+            ),
+            "peak_cpu": getattr(evaluator_stats, "peak_cpu", 0.0),
+            "peak_ram_mb": getattr(evaluator_stats, "peak_ram_mb", 0.0),
+            "peak_disk_mb": getattr(evaluator_stats, "peak_disk_mb", 0.0),
         },
         "search_verdict": (
             str(result.incumbent.outcome) if result.incumbent is not None else "NOT_RUN"
@@ -878,6 +1050,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"cache hits {report['accounting']['cache_hits']}, "
         f"replayed {report['accounting'].get('replayed', 0)}) |",
         f"| test executions | {report['accounting']['test_executions']} |",
+        f"| concurrency | peak {report['accounting'].get('peak_concurrency', 0)} of "
+        f"{report['accounting'].get('worker_cap', 0)} workers "
+        f"(worker {report['accounting'].get('worker_utilisation', 0.0):.0%}, "
+        f"CPU {report['accounting'].get('cpu_utilisation', 0.0):.0%}, "
+        f"RAM {report['accounting'].get('ram_utilisation', 0.0):.0%}, "
+        f"disk {report['accounting'].get('disk_utilisation', 0.0):.0%}) |",
         "",
         f"Reason: {search_block['reason'] or '—'}",
         "",
@@ -1223,7 +1401,7 @@ def _run_optimize_impl(
             snapshot.canonical_ids,
             snapshot=snapshot,
             config=config,
-            evaluate=inner,
+            evaluate=batched,
             deadline=deadline,
             batch=batched.map,
             progress=progress,
