@@ -436,10 +436,6 @@ def bulkpr_official_scorer_provenance(
         path = raw
         if isinstance(manifest, Mapping):
             expected = manifest.get("official_scorer_sha256")
-    elif raw is True:
-        info.update(status="AVAILABLE", blocked=False, available=True, reason=None,
-                    kind="declared", path=None, pinned=False)
-        return info
     else:
         info["reason"] = "blocked: official BulkPR scorer declaration is invalid"
         return info

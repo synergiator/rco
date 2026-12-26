@@ -383,6 +383,20 @@ def test_report_extras_blocked_when_official_scorer_missing(tmp_path):
     assert "official BulkPR scorer" in official["reason"]
 
 
+def test_report_extras_blocked_when_official_scorer_is_only_boolean_declared(tmp_path):
+    upstream = _write_upstream_artifact(tmp_path, pin=True)
+    manifest, _ = _write_manifest(tmp_path, upstream=upstream, official_scorer=True)
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+
+    _assert_extras_separate(report)
+    official = report["official_metrics"]
+    assert official["status"] == "BLOCKED"
+    assert official["blocked"] is True and official["available"] is False
+    assert official["populated"] is False and official["score_claimed"] is False
+    assert official["metrics"] == {}
+    assert "official BulkPR scorer" in official["reason"]
+
+
 @pytest.mark.parametrize("case", ["unpinned", "wrong_commit", "missing_artifact"])
 def test_report_extras_blocked_when_upstream_artifact_not_pinned(tmp_path, case):
     scorer = _write_official_scorer(tmp_path, pin=True)
