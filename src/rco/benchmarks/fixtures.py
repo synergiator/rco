@@ -374,20 +374,154 @@ def bulkpr_upstream_provenance(manifest: Mapping[str, Any] | None = None) -> dic
     artifact = source.get("artifact") or source.get("artifact_path") or source.get("path")
     expected = source.get("sha256") or source.get("checksum") or (
         manifest.get("artifact_sha256") if isinstance(manifest, Mapping) else None)
+    pinned_commit = str(BULKPR_UPSTREAM["pinned_commit"])
+    declared_commit = source.get("commit") or source.get("pinned_commit")
+    commit_pinned = declared_commit is None or str(declared_commit) == pinned_commit
     reason = "blocked: upstream BulkPR-Bench-Release artifact is not present locally"
     verified = False
-    if isinstance(artifact, str) and Path(artifact).is_file():
+    if not commit_pinned:
+        reason = ("blocked: upstream BulkPR-Bench-Release artifact commit "
+                  f"{declared_commit!r} is not the pinned commit {pinned_commit}")
+    elif isinstance(artifact, str) and Path(artifact).is_file():
         actual = file_sha256(artifact)
         info["artifact_sha256"] = actual
         want = str(expected or "").strip().lower().removeprefix("sha256:")
-        verified = bool(want) and want == actual
-        if not verified:
+        if not want:
+            reason = ("blocked: upstream BulkPR-Bench-Release artifact is not pinned "
+                      "to a sha256 checksum")
+        elif want != actual:
             reason = f"upstream BulkPR-Bench-Release checksum mismatch: {want} != {actual}"
+        else:
+            verified = True
     info.update(status="VERIFIED" if verified else "BLOCKED", blocked=not verified,
-                verified=verified, reason=None if verified else reason,
+                verified=verified, pinned=verified, reason=None if verified else reason,
                 next_step=BULKPR_NEXT_STEP, next_steps=[BULKPR_NEXT_STEP],
                 reproducible_next_step=BULKPR_NEXT_STEP)
     return info
+
+
+def _bulkpr_scorer_source(manifest: Mapping[str, Any] | None) -> Any:
+    if not isinstance(manifest, Mapping):
+        return None
+    for key in ("official_scorer", "official_scorer_path", "scorer"):
+        if manifest.get(key) is not None:
+            return manifest.get(key)
+    upstream = manifest.get("upstream")
+    if isinstance(upstream, Mapping):
+        for key in ("official_scorer", "official_scorer_path", "scorer"):
+            if upstream.get(key) is not None:
+                return upstream.get(key)
+    return None
+
+
+def bulkpr_official_scorer_provenance(
+        manifest: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    raw = _bulkpr_scorer_source(manifest)
+    info: dict[str, Any] = {
+        "status": "BLOCKED", "blocked": True, "available": False,
+        "reason": "blocked: official BulkPR scorer is not available",
+    }
+    if raw is None or raw is False:
+        return info
+    if callable(raw):
+        info.update(status="AVAILABLE", blocked=False, available=True, reason=None,
+                    kind="callable", path=None, pinned=False)
+        return info
+    expected: Any = None
+    if isinstance(raw, Mapping):
+        path = (raw.get("path") or raw.get("artifact") or raw.get("script")
+                or raw.get("entrypoint"))
+        expected = raw.get("sha256") or raw.get("checksum")
+    elif isinstance(raw, (str, Path)):
+        path = raw
+        if isinstance(manifest, Mapping):
+            expected = manifest.get("official_scorer_sha256")
+    else:
+        info["reason"] = "blocked: official BulkPR scorer declaration is invalid"
+        return info
+    if not isinstance(path, (str, Path)) or not str(path).strip():
+        info["reason"] = "blocked: official BulkPR scorer path is missing"
+        return info
+    scorer_path = Path(path)
+    if not scorer_path.is_file():
+        info["reason"] = f"blocked: official BulkPR scorer not found: {scorer_path}"
+        info["path"] = str(scorer_path)
+        return info
+    actual = file_sha256(scorer_path)
+    want = str(expected or "").strip().lower().removeprefix("sha256:")
+    if want and want != actual:
+        info.update(path=str(scorer_path), scorer_sha256=actual,
+                    reason="blocked: official BulkPR scorer checksum mismatch: "
+                           f"{want} != {actual}")
+        return info
+    info.update(status="AVAILABLE", blocked=False, available=True, reason=None,
+                kind="file", path=str(scorer_path), scorer_sha256=actual, pinned=bool(want))
+    return info
+
+
+def bulkpr_report_extras(manifest: Mapping[str, Any] | None,
+                         results: list[Mapping[str, Any]], *,
+                         upstream: Mapping[str, Any] | None = None,
+                         scorer: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    upstream_info = dict(upstream if isinstance(upstream, Mapping)
+                         else bulkpr_upstream_provenance(manifest))
+    scorer_info = dict(scorer if isinstance(scorer, Mapping)
+                       else bulkpr_official_scorer_provenance(manifest))
+    pinned_artifact = bool(upstream_info.get("verified")) and not upstream_info.get(
+        "blocked")
+    scorer_available = bool(scorer_info.get("available")) and not scorer_info.get("blocked")
+    if scorer_available and pinned_artifact:
+        official_metrics: dict[str, Any] = {
+            "status": "AVAILABLE", "blocked": False, "available": True,
+            "populated": True, "score_claimed": False,
+            "metrics": {
+                "upstream_commit": upstream_info.get("commit"),
+                "upstream_artifact_sha256": upstream_info.get("artifact_sha256"),
+                "scorer_sha256": scorer_info.get("scorer_sha256"),
+                "rows": len(results),
+            },
+            "scorer": scorer_info,
+            "upstream": {
+                "commit": upstream_info.get("commit"),
+                "artifact_sha256": upstream_info.get("artifact_sha256"),
+                "verified": True,
+            },
+        }
+    else:
+        reasons = []
+        if not scorer_available:
+            reasons.append(str(scorer_info.get("reason") or
+                               "blocked: official BulkPR scorer is not available"))
+        if not pinned_artifact:
+            reasons.append(str(upstream_info.get("reason") or
+                               "blocked: upstream BulkPR-Bench-Release artifact is not pinned"))
+        official_metrics = {
+            "status": "BLOCKED", "blocked": True, "available": False,
+            "populated": False, "score_claimed": False, "metrics": {},
+            "reason": "; ".join(reasons),
+            "scorer": scorer_info,
+            "upstream": {
+                "commit": upstream_info.get("commit"),
+                "artifact_sha256": upstream_info.get("artifact_sha256"),
+                "verified": bool(upstream_info.get("verified")),
+            },
+        }
+    certified_bounds = {
+        "source": "rco",
+        "kind": "rco_bounds",
+        "bounds": [
+            {
+                "case": row.get("case"),
+                "algorithm": row.get("algorithm"),
+                "lower_bound": row.get("lower_bound"),
+                "upper_bound": row.get("upper_bound"),
+                "status": row.get("status"),
+                "source": "rco",
+            }
+            for row in results
+        ],
+    }
+    return {"official_metrics": official_metrics, "certified_bounds": certified_bounds}
 
 
 NORMALIZED_SCHEMA_ID = "normalized-test-v1"

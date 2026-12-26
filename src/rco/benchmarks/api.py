@@ -516,6 +516,7 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
     scoring = _score_bulkpr_witness(witness, validated["fixture"])
     upstream = fx.bulkpr_upstream_provenance(manifest)
     blocked = bool(upstream.get("blocked"))
+    extras = fx.bulkpr_report_extras(manifest, results, upstream=upstream)
     provenance = {
         "manifest": manifest.get("name", ""),
         "suite": manifest.get("suite", fx.BULKPR_ADAPTER),
@@ -545,7 +546,7 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
         "requirements_compatible": not incompatibilities,
         "incompatibilities": incompatibilities,
         "results": results, "provenance": provenance, "scoring": scoring,
-        "frozen_score": scoring,
+        "frozen_score": scoring, **extras,
     }
     if public_input_path is not None:
         report["public_input_check"] = {
