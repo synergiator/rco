@@ -181,3 +181,79 @@ def test_oracle_aware_rejects_solver_witness_mismatch(tmp_path, monkeypatch):
     monkeypatch.setattr(benchmark_api, "_run_case", wrong_witness)
     with pytest.raises(ValueError, match="oracle-aware validation failed.*optimal_ids"):
         run_manifest(manifest, output_dir=tmp_path / "results")
+
+
+def test_blind_public_input_excludes_hidden_oracle_and_sentinel(tmp_path):
+    fixture = _fixture()
+    fixture["cases"][0]["oracle"]["hidden_marker"] = "NEVER-EXPOSE-HIDDEN-ORACLE-123"
+    fixture["cases"][0]["metadata"] = {"nickname": "public-case"}
+    manifest, _ = _write_manifest(tmp_path, fixture=fixture, track="blind")
+    output_dir = tmp_path / "results"
+    report = run_manifest(manifest, output_dir=output_dir)
+
+    public = Path(report["public_input_path"])
+    assert public.is_dir()
+    files = [path for path in public.rglob("*") if path.is_file()]
+    assert files
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        assert "NEVER-EXPOSE-HIDDEN-ORACLE-123" not in text
+        assert "optimal_ids" not in text
+        assert "hidden_gates" not in text
+        assert "do-not-leak-hidden-marker" not in text
+    payload = json.loads((public / "public-manifest.json").read_text(encoding="utf-8"))
+    case = payload["cases"][0]
+    assert case["base_sha"] == "1" * 40
+    assert [head["sha"] for head in case["pr_heads"]] == ["a" * 40, "b" * 40]
+    assert case["public_gates"] == ["python -m pytest -q"]
+    assert case["metadata"] == {"nickname": "public-case"}
+    assert "oracle" not in case
+
+    output = Path(report["output_dir"])
+    assert output == output_dir and output.is_dir()
+    assert output.resolve() != public.resolve()
+    assert not public.is_relative_to(output)
+    assert not output.is_relative_to(public)
+
+
+def test_blind_witness_frozen_before_scoring_and_scoring_phase_is_ordered(tmp_path, monkeypatch):
+    from rco.benchmarks import api as benchmark_api
+
+    manifest, _ = _write_manifest(tmp_path, track="blind")
+    events: list[str] = []
+    real_run_case = benchmark_api._run_case
+    real_score = benchmark_api.score_frozen
+
+    def observed_run_case(*args, **kwargs):
+        events.append("optimize")
+        return real_run_case(*args, **kwargs)
+
+    def observed_score(witness_path, truth):
+        witness = Path(witness_path)
+        assert witness.is_file()
+        events.append("score")
+        payload = json.loads(witness.read_text(encoding="utf-8"))
+        assert [row["algorithm"] for row in payload["rows"]] == ["fifo", "adaptive"]
+        return real_score(witness_path, truth)
+
+    monkeypatch.setattr(benchmark_api, "_run_case", observed_run_case)
+    monkeypatch.setattr(benchmark_api, "score_frozen", observed_score)
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+
+    assert report["witness_frozen_before_scoring"] is True
+    assert events and events[-1] == "score"
+    assert events[:-1] and all(event == "optimize" for event in events[:-1])
+    witness = tmp_path / "results" / "frozen_witness.json"
+    assert witness.is_file()
+
+
+def test_blind_report_does_not_overclaim_process_level_isolation(tmp_path):
+    manifest, _ = _write_manifest(tmp_path, track="blind")
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+    serialized = json.dumps(report).lower()
+    assert "proves process-level isolation" not in serialized
+    assert "process-level isolation" not in serialized
+    assert "process isolation" not in serialized
+    assert report.get("process_isolated") is not True
+    assert report["public_input_check"]["method"] == "byte-scan"
+    assert report["public_input_check"]["scope"] == "public input file contents only"
