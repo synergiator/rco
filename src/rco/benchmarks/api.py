@@ -250,19 +250,44 @@ def _run_case(fixture: dict[str, Any], algorithm: str, *, budget: int, seed: int
         row["notes"] = list(base["notes"])
     if base.get("alias_of") is not None:
         row["alias_of"] = base["alias_of"]
+    for key in ("bulkpr_requirements", "incompatibilities", "requirements_compatible",
+                "incompatible"):
+        if key in base:
+            row[key] = base[key]
     return row
 
 
-def _bulkpr_standard_fixture(case: dict[str, Any]) -> dict[str, Any]:
+def _bulkpr_requirement_payload(case: dict[str, Any],
+                                manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+    fields = benchmark_adapters.BULKPR_REQUIREMENT_FIELDS
+    payload = {key: case[key] for key in fields if key in case}
+    if isinstance(manifest, dict):
+        manifest_requirements = {key: manifest[key] for key in fields if key in manifest}
+        if manifest_requirements:
+            payload["manifest_requirements"] = manifest_requirements
+    return payload
+
+
+def _bulkpr_run_ordering(fixture: dict[str, Any]) -> str:
+    for source in (fixture, fixture.get("manifest_requirements")):
+        if isinstance(source, dict) and source.get("ordering") in {"canonical", "permutation"}:
+            return source["ordering"]
+    return "canonical"
+
+
+def _bulkpr_standard_fixture(case: dict[str, Any],
+                             manifest: dict[str, Any] | None = None) -> dict[str, Any]:
     candidates = fx.bulkpr_candidates(case)
     ids = {candidate["id"] for candidate in candidates}
     optimal = [str(item) for item in case["oracle"]["optimal_ids"]]
     passing = [optimal] if optimal and all(item in ids for item in optimal) else []
-    return {
+    fixture = {
         "case": str(case["id"]), "base": {"sha": str(case["base_sha"]), "passes": True},
         "candidates": candidates,
         "ground_truth": {"oracle_optimum": len(optimal), "passing_orders": passing},
     }
+    fixture.update(_bulkpr_requirement_payload(case, manifest))
+    return fixture
 
 
 _BLIND_FORBIDDEN_TOKENS: tuple[str, ...] = (
@@ -310,6 +335,12 @@ def _bulkpr_public_case(case: dict[str, Any], secrets: tuple[str, ...]) -> dict[
         "public_gates": list(case["public_gates"]),
         "policy": case["policy"],
     }
+    for key in benchmark_adapters.BULKPR_REQUIREMENT_FIELDS:
+        if key == "policy" or key not in case:
+            continue
+        cleaned = _blind_public_value(case[key], secrets)
+        if cleaned is not _BLIND_OMIT:
+            public[key] = cleaned
     if "base_ref" in case:
         public["base_ref"] = case["base_ref"]
     metadata = case.get("metadata")
@@ -366,12 +397,15 @@ def _materialize_bulkpr_public_input(public_root: Path, manifest: dict[str, Any]
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _bulkpr_blind_fixture(case: dict[str, Any]) -> dict[str, Any]:
-    return {
+def _bulkpr_blind_fixture(case: dict[str, Any],
+                          manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+    fixture = {
         "case": str(case["id"]),
         "base": {"sha": str(case["base_sha"]), "passes": True},
         "candidates": fx.bulkpr_candidates(case),
     }
+    fixture.update(_bulkpr_requirement_payload(case, manifest))
+    return fixture
 
 
 def _bulkpr_truth(fixture: dict[str, Any]) -> dict[str, Any]:
@@ -445,21 +479,24 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
         public_payload = _materialize_bulkpr_public_input(public_root, manifest, validated)
         public_input_path = public_root
         fixtures = {
-            str(case["id"]): _bulkpr_blind_fixture(case)
+            str(case["id"]): _bulkpr_blind_fixture(case, manifest)
             for case in public_payload["cases"]
         }
     else:
-        fixtures = {str(case["id"]): _bulkpr_standard_fixture(case) for case in cases}
+        fixtures = {
+            str(case["id"]): _bulkpr_standard_fixture(case, manifest) for case in cases
+        }
     cache_path = output / "benchmark-cache.json"
     raw_cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.is_file() else {}
     cache = dict(raw_cache) if isinstance(raw_cache, dict) else {}
     cache_mode = "warm" if cache else "cold"
     results = []
     for case_id, fixture in fixtures.items():
+        ordering = _bulkpr_run_ordering(fixture)
         for algorithm in validated["algorithms"]:
             row = _run_case(
                 fixture, algorithm, budget=validated["budget"], seed=validated["seed"],
-                ordering="canonical", cache=cache, cache_mode=cache_mode)
+                ordering=ordering, cache=cache, cache_mode=cache_mode)
             row.update(adapter=fx.BULKPR_ADAPTER, repository=repos[case_id],
                        policy=validated["policy"])
             if validated["track"] == "blind":
@@ -489,6 +526,10 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
         "upstream": upstream, "cache_mode": cache_mode,
         "cache_hits": sum(row["cache_hits"] for row in results),
     }
+    incompatibilities = [
+        {"case": row.get("case"), "algorithm": row.get("algorithm"), **item}
+        for row in results for item in row.get("incompatibilities") or []
+    ]
     report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION, "adapter": fx.BULKPR_ADAPTER,
         "format": fx.BULKPR_FORMAT, "track": validated["track"],
@@ -497,6 +538,8 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
         "output_dir": str(output),
         "public_input_path": str(public_input_path) if public_input_path is not None else None,
         "witness_frozen_before_scoring": witness_frozen_before_scoring,
+        "requirements_compatible": not incompatibilities,
+        "incompatibilities": incompatibilities,
         "results": results, "provenance": provenance, "scoring": scoring,
         "frozen_score": scoring,
     }

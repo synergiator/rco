@@ -257,3 +257,60 @@ def test_blind_report_does_not_overclaim_process_level_isolation(tmp_path):
     assert report.get("process_isolated") is not True
     assert report["public_input_check"]["method"] == "byte-scan"
     assert report["public_input_check"]["scope"] == "public input file contents only"
+
+
+def test_bulkpr_honours_manifest_incremental_and_canonical_order_requirement(tmp_path):
+    fixture = _fixture()
+    fixture["cases"][0]["ordering"] = "canonical"
+    manifest, _ = _write_manifest(tmp_path, fixture=fixture, ordering="canonical")
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+
+    assert report["requirements_compatible"] is True
+    assert report["incompatibilities"] == []
+    for row in report["results"]:
+        assert row["requirements_compatible"] is True and not row.get("incompatibilities")
+        requirements = row["bulkpr_requirements"]
+        assert requirements["policy"] == "incremental"
+        assert requirements["ordering"] == "canonical"
+        honored = {item["requirement"] for item in requirements["honored"]}
+        assert {"verification_policy", "ordering"} <= honored
+
+
+def test_bulkpr_honours_declared_fixed_order_in_fixture():
+    from rco.benchmarks.adapters import run_algorithm
+
+    fixture = {
+        "case": "bulkpr-fixed-order", "base": {"sha": "1" * 40, "passes": True},
+        "candidates": [
+            {"id": "pr-a", "sha": "a" * 40, "files": {"a.txt": "a"}},
+            {"id": "pr-b", "sha": "b" * 40, "files": {"b.txt": "b"}}],
+        "policy": "incremental", "ordering": "fixed", "required_order": ["pr-b", "pr-a"],
+        "ground_truth": {"oracle_optimum": 2,
+                         "passing_orders": [["pr-b"], ["pr-b", "pr-a"]]},
+    }
+    row = run_algorithm("bulkpr", fixture, budget=8, cache={})
+
+    assert row["requirements_compatible"] is True
+    assert row["selected_ids"] == ["pr-b", "pr-a"]
+    order_requirement = row["bulkpr_requirements"]["required_order"]
+    assert order_requirement == ["pr-b", "pr-a"]
+    honored = {item["requirement"] for item in row["bulkpr_requirements"]["honored"]}
+    assert {"verification_policy", "ordering", "order"} <= honored
+
+
+def test_incompatible_rolling_and_order_requirements_are_recorded_not_approximated(tmp_path):
+    fixture = _fixture()
+    fixture["cases"][0]["rolling"] = True
+    fixture["cases"][0]["required_order"] = ["pr-a", "unknown-pr"]
+    manifest, _ = _write_manifest(tmp_path, fixture=fixture, rolling=True)
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+
+    expected = {"rolling_verification", "order"}
+    assert report["requirements_compatible"] is False
+    assert expected <= {item["requirement"] for item in report["incompatibilities"]}
+    for row in report["results"]:
+        assert row["requirements_compatible"] is False and row["incompatible"] is True
+        assert row["verification_outcome"] == "UNSUPPORTED"
+        assert row["evaluations"] == 0 and row["selected_ids"] == []
+        assert expected <= {item["requirement"] for item in row["incompatibilities"]}
+        assert any("incompatible BulkPR requirement" in note for note in row.get("notes", []))
