@@ -874,6 +874,115 @@ def permutations_of(
     return list(iter_permutations_of(ids, budget, seed, max_size))
 
 
+def _swap_and_insertion_neighbors(order: Sequence[str]) -> list[tuple[str, ...]]:
+    """All distinct one-move orders reachable by swapping or reinserting one element."""
+    base = tuple(order)
+    if len(base) < 2:
+        return []
+    neighbors: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = {base}
+    for source in range(len(base)):
+        for target in range(len(base)):
+            if source == target:
+                continue
+            moved = list(base)
+            moved.insert(target, moved.pop(source))
+            candidate = tuple(moved)
+            if candidate not in seen:
+                seen.add(candidate)
+                neighbors.append(candidate)
+    for left in range(len(base)):
+        for right in range(left + 1, len(base)):
+            swapped = list(base)
+            swapped[left], swapped[right] = swapped[right], swapped[left]
+            candidate = tuple(swapped)
+            if candidate not in seen:
+                seen.add(candidate)
+                neighbors.append(candidate)
+    return neighbors
+
+
+def seeded_local_order_search(
+    orders: Sequence[Sequence[str]] | Sequence[str],
+    *,
+    snapshot: Snapshot,
+    config: RunConfig,
+    relations: Relations | None = None,
+    max_candidates: int | None = None,
+    budget: int | None = None,
+    deadline: Callable[[], bool] | None = None,
+) -> list[tuple[str, ...]]:
+    """Deterministic, seed-driven local search over candidate orders.
+
+    Starts from promising orders and expands locally with swap and insertion moves, keeping
+    only orders that respect declared dependencies (and the declared relations). The move order
+    is shuffled from ``optimization.seed`` but bounded by ``max_candidates`` (``guided_order``
+    policy default, or an explicit ``budget``) and ``deadline``; the result is reproducible for
+    a fixed seed and never exceeds the configured limit.
+    """
+    declared = relations or Relations()
+    if orders and all(isinstance(item, str) for item in orders):
+        seeds = [snapshot.canonical(tuple(orders))]  # type: ignore[arg-type]
+    else:
+        seeds = [
+            tuple(order)
+            for order in orders  # type: ignore[union-attr]
+            if order and declared.respects_dependencies(order) and declared.admissible(order)
+        ]
+    limit = (
+        max_candidates
+        if max_candidates is not None
+        else config.optimization.guided_order.max_candidates
+    )
+    if budget is not None:
+        limit = min(limit, budget)
+    if config.optimization.max_evaluations is not None:
+        limit = min(limit, config.optimization.max_evaluations)
+    if limit <= 0 or (deadline is not None and deadline()):
+        return []
+
+    produced: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = set()
+    queue: list[tuple[str, ...]] = []
+
+    def admit(order: Sequence[str]) -> bool:
+        candidate = tuple(order)
+        if len(produced) >= limit or candidate in seen:
+            return False
+        if not declared.respects_dependencies(candidate):
+            return False
+        if not declared.admissible(candidate):
+            return False
+        seen.add(candidate)
+        produced.append(candidate)
+        queue.append(candidate)
+        return True
+
+    for seed in seeds:
+        admit(seed)
+    base_key = "|".join(seeds[0]) if seeds else "|".join(snapshot.canonical_ids)
+    rng = random.Random(f"{config.optimization.seed}:local-orders:{base_key}")
+    cursor = 0
+    while cursor < len(queue) and len(produced) < limit:
+        if deadline is not None and deadline():
+            break
+        current = queue[cursor]
+        cursor += 1
+        neighbors = _swap_and_insertion_neighbors(current)
+        rng.shuffle(neighbors)
+        for neighbor in neighbors:
+            if len(produced) >= limit:
+                break
+            if deadline is not None and deadline():
+                break
+            admit(neighbor)
+    return produced[:limit]
+
+
+#: Alias for callers that prefer the shorter name.
+local_order_search = seeded_local_order_search
+
+
 def _guided_order_candidates(
     canonical: Sequence[str],
     snapshot: Snapshot,
@@ -883,7 +992,8 @@ def _guided_order_candidates(
     graph: Any | None = None,
 ) -> list[tuple[str, ...]]:
     """Bounded unique orders: canonical, admissible reverse, then dependency-respecting
-    topological orders whose tie-breaks may be ranked by ancestry/interaction evidence."""
+    topological orders whose tie-breaks may be ranked by ancestry/interaction evidence,
+    then seeded local swap/insertion moves around those promising orders."""
     cycles = relations.dependency_cycles(canonical)
     if cycles:
         raise ConfigError(_cycle_diagnostics(cycles))
@@ -915,6 +1025,15 @@ def _guided_order_candidates(
         if len(produced) >= limit:
             break
         add(stable_topological_order(base, relations.dependencies, tie_break=tie_break))
+    if len(produced) < limit:
+        for order in seeded_local_order_search(
+            produced,
+            snapshot=snapshot,
+            config=config,
+            relations=relations,
+            max_candidates=limit,
+        ):
+            add(order)
     return produced
 
 
