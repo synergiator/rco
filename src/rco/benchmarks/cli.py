@@ -14,8 +14,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--manifest", default=None, help="manifest path")
     parser.add_argument("--output-dir", default="benchmark-results/smoke")
     parser.add_argument("--full", action="store_true", help="opt in to the full suite manifest")
+    parser.add_argument("--bulkpr", action="store_true", help="use the local BulkPR adapter")
+    parser.add_argument("--adapter", default=None, choices=["bulkpr"])
     parser.add_argument("--json", action="store_true", help="emit the complete report JSON")
     args = parser.parse_args(argv)
+    opt_in = args.bulkpr or args.adapter == "bulkpr"
+    if opt_in and not args.manifest:
+        print("rco benchmark: --bulkpr requires --manifest with a local fixture manifest",
+              file=sys.stderr)
+        return 2
     if args.manifest:
         manifest_path = Path(args.manifest)
     else:
@@ -26,6 +33,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if opt_in and isinstance(manifest, dict) and "adapter" not in manifest:
+            manifest["adapter"] = "bulkpr"
         report = run_manifest(manifest, output_dir=Path(args.output_dir))
     except (OSError, ValueError) as exc:
         print(f"rco benchmark: {exc}", file=sys.stderr)
