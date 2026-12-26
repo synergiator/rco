@@ -12,8 +12,21 @@ Primary source: https://github.com/Eureka246/BulkPR-Bench-Release ; paper https:
 
 ## P1: Secondary executable datasets
 
-- MCon4J: https://arxiv.org/abs/2003.00154 . 389 three-way and 389 octopus conflict scenarios reported in paper. Locate available executable artifacts; adapt representative cases faithfully for higher-order semantic conflicts; document unavailable/non-adaptable cases.
-- AST-Merging-Evaluation: https://github.com/benedikt-schesch/AST-Merging-Evaluation . Pin and select small executable cases for textual merge classification, semantic conflicts and actual build/test verification. Large assets opt-in only.
+Adapters `mcon4j` and `ast-merging` consume the `normalized-test-v1` schema, materialize base
+files and `candidate_order` into a temporary real Git repository, merge each candidate and
+run declared gates. Classification comes only from execution: conflicting merge ->
+`MERGE_CONFLICT`, clean merge with failing gates -> `TEST_FAILURE`, clean merge with passing
+gates -> `PASS`, no gates -> `UNSUPPORTED` (never `PASS`). Reports carry `provenance.sha256`,
+`provenance.license` and `provenance.source`; missing provenance or malformed JSON is a
+validation failure. Offline fixtures are derived synthetic cases marked `derived: true` (not
+original upstream rows). Required toolchains: Git CLI and Python 3.12.
+
+- MCon4J: https://arxiv.org/abs/2003.00154 . Reports 389 three-way and 389 octopus scenarios.
+  Artifact is opt-in and currently blocked: no pinned executable artifact was located and its
+  licence is unverified; octopus scenarios remain unsupported.
+- AST-Merging-Evaluation: https://github.com/benedikt-schesch/AST-Merging-Evaluation . Upstream
+  repository is opt-in and not fetched or pinned here; large assets are never committed to
+  git, its licence is unverified and unbundled language toolchain scenarios are unsupported.
 
 ## P0: Synthetic Git fixtures with exact optima
 

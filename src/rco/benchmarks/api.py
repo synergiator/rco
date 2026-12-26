@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[3]
 REPORT_SCHEMA_VERSION = 1
 ALGORITHMS = benchmark_adapters.ALGORITHMS
 SUPPORTED_ALGORITHMS = frozenset((*ALGORITHMS, "exhaustive"))
+execute_case = classify_case = benchmark_adapters.execute_case
+validate_provenance = benchmark_adapters.validate_provenance
 REPORT_COLUMNS = (
     "case", "algorithm", "status", "verification_outcome", "verification_coverage",
     "selected_ids", "lower_bound", "upper_bound", "oracle_optimum", "oracle_gap_percent",
@@ -263,11 +265,14 @@ def _bulkpr_scoring(output: Path, fixture: dict[str, Any],
     truth: dict[str, Any] = {}
     for case in fixture["cases"]:
         case_id = str(case["id"])
-        ids = [candidate["id"] for candidate in fx.bulkpr_candidates(case)]
+        standard = _bulkpr_standard_fixture(case)
+        ids = [candidate["id"] for candidate in standard["candidates"]]
         optimal = [str(item) for item in case["oracle"]["optimal_ids"]]
-        passing = {tuple(optimal)} if optimal and all(x in ids for x in optimal) else set()
-        passing.update(tuple(r["selected_ids"]) for r in results if r["case"] == case_id)
-        passing = passing or {()}
+        # Ground truth comes only from the fixture oracle, never from solver outputs.
+        passing = {tuple(order) for order in standard["ground_truth"]["passing_orders"]}
+        if standard["base"].get("passes"):
+            # Accepting no PRs applies no change and leaves the passing base intact.
+            passing.add(())
         truth[case_id] = {"ids": ids, "oracle_optimum": len(optimal),
                           "passing_orders": [list(o) for o in sorted(passing)]}
     witness = output / "frozen_witness.json"
@@ -348,6 +353,9 @@ def _provenance(manifest: dict[str, Any], validated: dict[str, Any], *,
         "fixture_catalogue": {
             key: reference.get(key) for key in ("path", "checksum", "license", "revision")
         },
+        "sha256": reference.get("checksum"),
+        "license": reference.get("license") or fx.LICENCE,
+        "source": manifest.get("source") or "generated in-repo; offline synthetic fixtures",
         "fixture_schema": fx.SCHEMA_ID,
         "fixture_license": fx.LICENCE,
         "fixture_revision": fx.PINNED_REVISION,

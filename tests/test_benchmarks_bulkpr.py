@@ -103,3 +103,37 @@ def test_blocked_upstream_status_has_reproducible_next_step(tmp_path):
     assert "d0483b579f699f0487d6382fc38f3bc8a42e0190" in next_step
     assert upstream["reproducible_next_step"] == next_step
     assert "blocked" in upstream["reason"].lower()
+
+
+def test_scoring_truth_comes_only_from_fixture_oracle(tmp_path, monkeypatch):
+    """A solver order outside the declared oracle must not become passing truth."""
+    manifest, _ = _write_manifest(tmp_path)
+    from rco.benchmarks import api as benchmark_api
+
+    def non_oracle_row(fixture, algorithm, *, budget, seed, ordering, cache, cache_mode):
+        return {
+            "case": fixture["case"], "algorithm": algorithm, "status": "FEASIBLE",
+            "verification_outcome": "PASS", "verification_coverage": None,
+            "selected_ids": ["pr-b"], "lower_bound": 1, "upper_bound": 2,
+            "oracle_optimum": 2, "oracle_gap_percent": 50.0, "evaluations": 1,
+            "cpu_seconds": 0.0, "elapsed_seconds": 0.0, "cache_mode": cache_mode,
+            "cache_hits": 0, "tree_sha": None, "budget": budget, "derived": False,
+            "reasons": {"verification_coverage": "", "tree_sha": ""},
+        }
+
+    monkeypatch.setattr(benchmark_api, "_run_case", non_oracle_row)
+    with pytest.raises(ValueError, match="invalid passing order"):
+        run_manifest(manifest, output_dir=tmp_path / "results")
+    witness = json.loads(
+        (tmp_path / "results" / "frozen_witness.json").read_text(encoding="utf-8"))
+    assert [row["selected_ids"] for row in witness["rows"]] == [["pr-b"], ["pr-b"]]
+
+
+def test_scoring_accepts_oracle_order_and_empty_base_order(tmp_path):
+    manifest, _ = _write_manifest(tmp_path)
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+    rows = {row["algorithm"]: row for row in report["frozen_score"]["rows"]}
+    assert rows["adaptive"]["order"] == ["pr-a", "pr-b"]
+    assert rows["adaptive"]["status"] == "OPTIMAL"
+    assert rows["fifo"]["order"] == []
+    assert rows["fifo"]["status"] == "UNKNOWN"

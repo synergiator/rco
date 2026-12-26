@@ -387,3 +387,69 @@ def bulkpr_upstream_provenance(manifest: Mapping[str, Any] | None = None) -> dic
                 next_step=BULKPR_NEXT_STEP, next_steps=[BULKPR_NEXT_STEP],
                 reproducible_next_step=BULKPR_NEXT_STEP)
     return info
+
+
+NORMALIZED_SCHEMA_ID = "normalized-test-v1"
+SECONDARY_CASES: tuple[str, ...] = tuple(
+    f"{dataset}/{name}" for dataset in ("mcon4j", "ast-merging")
+    for name in ("conflict", "gate-failure", "gate-pass", "no-gates"))
+#: Opt-in upstream sources and recorded blockers; no upstream dataset bytes are bundled.
+UPSTREAM_DATASETS: dict[str, dict[str, Any]] = {
+    "mcon4j": {
+        "reference": "https://arxiv.org/abs/2003.00154", "opt_in": True, "revision": None,
+        "artifact_status": "blocked: no pinned executable artifact; paper only",
+        "license": "unverified", "toolchains": ["Git CLI", "Python 3.12"],
+        "unsupported_scenarios": "octopus scenarios; unfetched upstream rows",
+    },
+    "ast-merging": {
+        "reference": "https://github.com/benedikt-schesch/AST-Merging-Evaluation",
+        "opt_in": True, "revision": None,
+        "artifact_status": "opt-in: upstream repository not fetched or pinned here",
+        "license": "unverified", "toolchains": ["Git CLI", "Python 3.12", "upstream toolchain"],
+        "unsupported_scenarios": "large upstream assets; unbundled toolchain scenarios",
+    },
+}
+
+
+def _derived_sha(case: dict[str, Any]) -> str:
+    clone = dict(case)
+    clone.pop("provenance", None)
+    return hashlib.sha256(_canonical_bytes(clone)).hexdigest()
+
+
+def secondary_fixtures() -> dict[str, dict[str, Any]]:
+    """Offline derived fixtures for both secondary adapters over normalized-test-v1."""
+    specs = {
+        "conflict": ({"shared.txt": "VALUE = 0\n"},
+                     [("a", {"shared.txt": "VALUE = 1\n"}),
+                      ("b", {"shared.txt": "VALUE = 2\n"})],
+                     [["test", "-f", "shared.txt"]]),
+        "gate-failure": ({"value.txt": "VALUE = 1\n"},
+                         [("a", {"a.txt": "a\n"}), ("b", {"b.txt": "b\n"})],
+                         [["test", "-f", "missing.txt"]]),
+        "gate-pass": ({"value.txt": "VALUE = 1\n"},
+                      [("a", {"a.txt": "a\n"}), ("b", {"b.txt": "b\n"})],
+                      [["test", "-f", "a.txt"], ["test", "-f", "b.txt"]]),
+        "no-gates": ({"value.txt": "VALUE = 1\n"}, [("a", {"a.txt": "a\n"})], None),
+    }
+    fixtures: dict[str, dict[str, Any]] = {}
+    for dataset in ("mcon4j", "ast-merging"):
+        for name, (base_files, candidates, gates) in specs.items():
+            case: dict[str, Any] = {
+                "schema": NORMALIZED_SCHEMA_ID, "case": f"{dataset}/{name}",
+                "dataset": dataset, "derived": True,
+                "candidate_order": [cid for cid, _ in candidates],
+                "base": {"ref": "main", "files": base_files},
+                "candidates": [{"id": cid, "ref": f"refs/heads/pr/{cid}", "files": files}
+                               for cid, files in candidates],
+                "metadata": {"origin": "derived-synthetic", "licence": LICENCE},
+                "provenance": {
+                    "license": LICENCE,
+                    "source": f"derived synthetic fixture for {dataset}; no upstream rows claimed",
+                },
+            }
+            if gates is not None:
+                case["verification"] = {"test": gates}
+            case["provenance"]["sha256"] = _derived_sha(case)
+            fixtures[case["case"]] = case
+    return fixtures

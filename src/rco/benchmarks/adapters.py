@@ -4,8 +4,13 @@ Adapters share snapshot, evaluation semantics, relations, seed, ordering and bud
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, MutableMapping
+import json
+import os
+import subprocess
+import tempfile
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 from rco.benchmarks import fixtures as fx
@@ -257,7 +262,8 @@ def execute_adapter(algorithm: str, context: AdapterContext,
     return _adapter_row(adapter, context, result, truth or _truth_for(context.fixture))
 
 def run_algorithm(
-    algorithm: str, fixture: Mapping[str, Any], *, budget: int, seed: int = fx.SMOKE_SEED,
+    algorithm: str, fixture: Mapping[str, Any], *, budget: int | None = None,
+    seed: int = fx.SMOKE_SEED,
     ordering: str = "canonical", cache: MutableMapping[str, str] | None = None,
     cache_mode: str | None = None, solver: bool | None = None,
 ) -> dict[str, Any]:
@@ -266,6 +272,8 @@ def run_algorithm(
     ``solver`` is explicit on every row and defaults to the configuration's on state; callers
     can opt out with ``solver=False``. ``cache_mode`` is ``"cold"``, ``"warm"`` or ``None``.
     """
+    if algorithm.strip().lower() in SECONDARY_DATASETS:
+        return execute_case(fixture, adapter=algorithm)
     if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
         raise ValueError("budget must be a positive integer")
     if ordering not in {"canonical", "permutation"}:
@@ -296,12 +304,221 @@ def run_algorithm(
     result = adapter.run(context)
     context.cache_hits = hits[0]
     return _adapter_row(adapter, context, result, truth)
+NORMALIZED_SCHEMA_ID = "normalized-test-v1"
+SECONDARY_DATASETS: tuple[str, ...] = ("mcon4j", "ast-merging")
+PROVENANCE_FIELDS: tuple[str, ...] = ("sha256", "license", "source")
+_DATASET_ALIASES = {"mcon4j": "mcon4j", "mcon-4j": "mcon4j", "mcon": "mcon4j",
+                    "astmerging": "ast-merging", "ast-merging": "ast-merging",
+                    "astmergingevaluation": "ast-merging"}
+_GIT_ENV = {
+    **dict.fromkeys(("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"), "RCO"),
+    **dict.fromkeys(("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"), "rco@localhost.invalid"),
+    **dict.fromkeys(("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"), "2000-01-01T00:00:00+0000"),
+    "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+def _canonical_dataset(name: str) -> str:
+    key = str(name).strip().lower().replace("_", "-").replace(" ", "-")
+    if key not in _DATASET_ALIASES:
+        raise ValueError(f"unknown secondary dataset adapter {name!r}")
+    return _DATASET_ALIASES[key]
+
+def validate_provenance(payload: Any) -> dict[str, str]:
+    """Require explicit sha256, license and source; absent or null fields are errors."""
+    prov = payload.get("provenance") if isinstance(payload, Mapping) else None
+    if not isinstance(prov, Mapping):
+        raise ValueError("fixture is missing provenance")
+    clean = {key: prov.get(key) for key in PROVENANCE_FIELDS}
+    for key, value in clean.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"fixture provenance missing {key}")
+    return {key: value.strip() for key, value in clean.items()}
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)):
+        return [value]
+    return list(value) if isinstance(value, Sequence) else [value]
+
+def _plan(fixture: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    raw = fixture.get("candidates", fixture.get("prs", []))
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ValueError("fixture candidates must be a list of objects")
+    candidates = [{"id": str(i), **item} for i, item in enumerate(raw)]
+    ids = [c["id"] for c in candidates]
+    order = fixture.get("candidate_order")
+    order = ids if order is None else [order] if isinstance(order, str) else order
+    if not isinstance(order, Sequence) or isinstance(order, (str, bytes)):
+        raise ValueError(f"invalid candidate_order {order!r}")
+    order = [str(x) for x in order]
+    if any(x not in ids for x in order):
+        raise ValueError(f"unknown candidate_order ids: {order}")
+    return candidates, order
+
+def _gate_commands(fixture: Mapping[str, Any]) -> list[str | list[str]]:
+    raw = fixture.get("gates", fixture.get("verification", fixture.get("verification_commands")))
+    if isinstance(raw, Mapping):
+        raw = [v for k in ("setup", "build", "test") for v in _as_list(raw.get(k))]
+    commands: list[str | list[str]] = []
+    for entry in _as_list(raw):
+        value = entry.get("command") if isinstance(entry, Mapping) else entry
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            value = [str(part) for part in value]
+        if (isinstance(value, str) and value.strip()) or (isinstance(value, list) and value):
+            commands.append(value)
+        elif value is not None:
+            raise ValueError(f"invalid gate entry {entry!r}")
+    return commands
+
+def _git(repo: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, **_GIT_ENV}
+    argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "credential.helper=", *args]
+    done = subprocess.run(argv, cwd=repo, capture_output=True, text=True, env=env,
+                          check=False, timeout=120)
+    if check and done.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
+    return done
+
+def _write_files(root: Path, files: Any) -> None:
+    for relative, content in (files.items() if isinstance(files, Mapping) else ()):
+        path = Path(str(relative))
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError(f"fixture path escapes repository: {relative!r}")
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+
+def _build_repo(repo: Path, fixture: Mapping[str, Any],
+                candidates: list[dict[str, Any]]) -> dict[str, str]:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q", "-b", "main", check=True)
+    _write_files(repo, (fixture.get("base") or {}).get("files", {}))
+    _git(repo, "add", "-A", check=True)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "base", check=True)
+    specs: dict[str, str] = {}
+    for index, candidate in enumerate(candidates):
+        branch = f"rco-candidate-{index}"
+        _git(repo, "checkout", "-q", "-B", branch, "main", check=True)
+        _write_files(repo, candidate.get("files", {}))
+        _git(repo, "add", "-A", check=True)
+        _git(repo, "commit", "-q", "--allow-empty", "-m",
+             f"candidate {candidate['id']}", check=True)
+        specs[str(candidate["id"])] = branch
+    _git(repo, "checkout", "-q", "main", check=True)
+    return specs
+
+def _execute_fixture(fixture: Mapping[str, Any]) -> dict[str, Any]:
+    candidates, order = _plan(fixture)
+    commands = _gate_commands(fixture)
+    conflict_files: list[str] = []
+    gates: list[dict[str, Any]] = []
+    detail = ""
+    with tempfile.TemporaryDirectory(prefix="rco-normalized-fixture-") as tmp:
+        repo = Path(tmp) / "repo"
+        specs = _build_repo(repo, fixture, candidates)
+        for step, candidate_id in enumerate(order):
+            done = _git(repo, "merge", "--no-ff", "--no-edit", "-m",
+                        f"merge {step} {candidate_id}", specs[candidate_id])
+            if done.returncode == 0:
+                continue
+            diffs = _git(repo, "diff", "--name-only", "--diff-filter=U")
+            conflict_files = [x for x in diffs.stdout.splitlines() if x.strip()]
+            detail = (done.stderr or done.stdout).strip()
+            classification = "MERGE_CONFLICT" if conflict_files else "INFRASTRUCTURE_FAILURE"
+            break
+        else:
+            classification = "UNSUPPORTED" if not commands else "PASS"
+            for command in commands:
+                shell = isinstance(command, str)
+                try:
+                    done = subprocess.run(command, cwd=repo, shell=shell, capture_output=True,
+                                          text=True, timeout=120, check=False)
+                    passed = done.returncode == 0
+                    gates.append({"command": command, "returncode": done.returncode,
+                                  "passed": passed, "output": (done.stdout + done.stderr)[-1000:]})
+                    if not passed:
+                        classification = "TEST_FAILURE"
+                except subprocess.TimeoutExpired:
+                    classification = "TIMEOUT"
+                except OSError as exc:
+                    classification, detail = "INFRASTRUCTURE_FAILURE", str(exc)
+                if classification != "PASS":
+                    break
+    derived = bool(fixture.get("derived", False))
+    return {
+        "case": str(fixture.get("case", fixture.get("id", ""))),
+        "candidate_order": list(order), "selected_ids": list(order),
+        "classification": classification, "outcome": classification,
+        "verification_outcome": classification, "derived": derived,
+        "case_origin": "derived" if derived else "original",
+        "verification_coverage": "gates" if gates else None,
+        "conflict_files": conflict_files, "gate_results": gates, "detail": detail,
+    }
+
+def validate_fixture(fixture: Any) -> dict[str, Any]:
+    """Validate provenance and normalized fixture shape before any execution."""
+    if not isinstance(fixture, Mapping):
+        raise ValueError("fixture must be an object")
+    validate_provenance(fixture)
+    _plan(fixture)
+    return dict(fixture)
+
+def execute_case(fixture: Mapping[str, Any], *, adapter: str | None = None) -> dict[str, Any]:
+    """Execute one normalized-test-v1 case against a real temporary Git repository."""
+    validated = validate_fixture(fixture)
+    provenance = validate_provenance(validated)
+    dataset = adapter if adapter is not None else validated.get("dataset")
+    name = _canonical_dataset(str(dataset)) if dataset else ""
+    row = _execute_fixture(validated)
+    row.update({"dataset": name, "adapter": name, "provenance": provenance})
+    if "expected_outcome" in validated:
+        row["upstream_expected_outcome"] = validated["expected_outcome"]
+        row["expected_outcome_matches"] = validated["expected_outcome"] == row["outcome"]
+    return row
+
+classify_case = execute_case
+
+DATASET_ADAPTERS: dict[str, Callable[..., dict[str, Any]]] = {
+    name: (lambda fixture, _name=name: execute_case(fixture, adapter=_name))
+    for name in SECONDARY_DATASETS}
+
+def get_dataset_adapter(name: str) -> Callable[..., dict[str, Any]]:
+    return DATASET_ADAPTERS[_canonical_dataset(name)]
+
+def run_secondary_case(name: str, fixture: Mapping[str, Any]) -> dict[str, Any]:
+    return get_dataset_adapter(name)(fixture)
+
+def load_json_fixture(path: str | Path) -> Any:
+    """Load JSON fixture data; malformed JSON raises ``ValueError``."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON in {path}: {exc}") from exc
+
+def execute_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Run a normalized manifest/list of cases and emit a provenance-bearing report."""
+    if not isinstance(manifest, Mapping):
+        raise ValueError("manifest must be an object")
+    raw = manifest.get("cases", manifest.get("fixtures"))
+    if isinstance(raw, Mapping):
+        raw = list(raw.values())
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("manifest must declare a non-empty cases list")
+    provenance = validate_provenance(manifest) if "provenance" in manifest else None
+    adapter = manifest.get("dataset") or manifest.get("adapter")
+    rows = [execute_case(case, adapter=adapter) for case in raw]
+    return {"schema_version": 1, "results": rows,
+            "provenance": provenance or rows[0]["provenance"]}
 
 run_adapter = run_case = run_algorithm
 
 __all__ = [
-    "ADAPTERS", "ALGORITHMS", "CACHE_MODES", "OPT_IN_ADAPTERS", "REGISTRY",
-    "AdapterContext", "AlgorithmAdapter", "adapter_names", "execute_adapter",
-    "get_adapter", "opt_in_adapter_names", "run_adapter", "run_algorithm", "run_case",
-    "snapshot_from_fixture",
+    "ADAPTERS", "ALGORITHMS", "CACHE_MODES", "DATASET_ADAPTERS", "NORMALIZED_SCHEMA_ID",
+    "OPT_IN_ADAPTERS", "PROVENANCE_FIELDS", "REGISTRY", "SECONDARY_DATASETS", "AdapterContext",
+    "AlgorithmAdapter", "adapter_names", "classify_case", "execute_adapter", "execute_case",
+    "execute_manifest", "get_adapter", "get_dataset_adapter", "load_json_fixture",
+    "opt_in_adapter_names", "run_adapter", "run_algorithm", "run_case", "run_secondary_case",
+    "snapshot_from_fixture", "validate_fixture", "validate_provenance",
 ]
