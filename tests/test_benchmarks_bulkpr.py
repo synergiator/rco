@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from rco.benchmarks import run_manifest
+from rco.benchmarks.adapters import (
+    ALGORITHMS,
+    adapter_names,
+    get_adapter,
+    opt_in_adapter_names,
+)
+from rco.benchmarks.fixtures import BULKPR_ADAPTER, BULKPR_FORMAT, BULKPR_UPSTREAM
+
+
+def _fixture(policy: str = "incremental") -> dict:
+    return {"schema_version": 1, "cases": [{
+        "id": "synthetic-bulkpr-1", "repository": "example/synthetic",
+        "base_sha": "1" * 40,
+        "pr_heads": [
+            {"id": "pr-a", "sha": "a" * 40, "ref": "refs/pull/1/head"},
+            {"id": "pr-b", "sha": "b" * 40, "ref": "refs/pull/2/head"},
+        ],
+        "public_gates": ["python -m pytest -q"], "policy": policy,
+        "oracle": {"optimal_ids": ["pr-a", "pr-b"],
+                   "hidden_gates": ["python -m pytest hidden"],
+                   "hidden_marker": "do-not-leak-hidden-marker"},
+    }]}
+
+
+def _write_manifest(tmp_path: Path, fixture: dict | None = None,
+                    **overrides) -> tuple[dict, str]:
+    payload = fixture if fixture is not None else _fixture()
+    path = tmp_path / "normalized-test-v1.json"
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    manifest = {
+        "version": 1, "adapter": "bulkpr", "format": "normalized-test-v1",
+        "offline": True, "mode": "offline", "fixture": str(path), "sha256": digest,
+        "licence": "CC BY 4.0", "policy": payload["cases"][0]["policy"],
+        "seed": 17, "budget": 8,
+    }
+    manifest.update(overrides)
+    return manifest, digest
+
+
+def test_happy_path_records_fixture_digest_and_upstream_provenance(tmp_path):
+    assert (BULKPR_ADAPTER, BULKPR_FORMAT) == ("bulkpr", "normalized-test-v1")
+    assert get_adapter("bulkpr").name == "bulkpr" and "bulkpr" in opt_in_adapter_names()
+    assert adapter_names() == ALGORITHMS
+    manifest, digest = _write_manifest(tmp_path)
+    output_dir = tmp_path / "results"
+    report = run_manifest(manifest, output_dir=output_dir)
+    assert report["adapter"] == "bulkpr" and report["format"] == "normalized-test-v1"
+    assert report["results"] and all(row["evaluations"] <= 8 for row in report["results"])
+    assert report["provenance"]["sha256"] == digest
+    assert report["provenance"]["fixture_sha256"] == digest
+    assert report["provenance"]["policy"]["protocol"] == "incremental"
+    assert "do-not-leak-hidden-marker" not in json.dumps(report)
+    assert json.loads((output_dir / "report.json").read_text(encoding="utf-8")) == report
+    assert (output_dir / "report.csv").is_file() and (output_dir / "report.md").is_file()
+    upstream = report["provenance"]["upstream"]
+    assert upstream["repository"] == "Eureka246/BulkPR-Bench-Release"
+    assert upstream["commit"] == "d0483b579f699f0487d6382fc38f3bc8a42e0190"
+    assert BULKPR_UPSTREAM["pinned_commit"] == upstream["commit"]
+    assert upstream["licence"] == "CC BY 4.0" and upstream["license_file"] == "LICENSE-DATA"
+    assert upstream["protocol"] == "README" and upstream["checksums"] == "CHECKSUMS.sha256"
+
+
+def test_sha256_mismatch_raises_before_scoring(tmp_path, monkeypatch):
+    manifest, _ = _write_manifest(tmp_path, sha256="0" * 64)
+    output_dir = tmp_path / "results"
+    monkeypatch.setattr("rco.benchmarks.api._run_case",
+                        lambda *a, **k: pytest.fail("scored before validation"))
+    with pytest.raises(ValueError, match="checksum|digest|sha256"):
+        run_manifest(manifest, output_dir=output_dir)
+    assert not output_dir.exists()
+
+
+def test_policy_mismatch_raises_before_scoring(tmp_path, monkeypatch):
+    manifest, _ = _write_manifest(tmp_path, fixture=_fixture(policy="final"))
+    manifest["policy"] = "incremental"
+    output_dir = tmp_path / "results"
+    monkeypatch.setattr("rco.benchmarks.api._run_case",
+                        lambda *a, **k: pytest.fail("scored before validation"))
+    with pytest.raises(ValueError, match="policy|incremental|protocol"):
+        run_manifest(manifest, output_dir=output_dir)
+    assert not output_dir.exists()
+
+
+def test_blocked_upstream_status_has_reproducible_next_step(tmp_path):
+    manifest, _ = _write_manifest(tmp_path)
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+    upstream = report["provenance"]["upstream"]
+    assert report["status"] == "BLOCKED" and report["blocked"] is True
+    assert upstream["status"] == "BLOCKED" and upstream["blocked"] is True
+    next_step = upstream["next_step"]
+    assert "git clone" in next_step and "CHECKSUMS.sha256" in next_step
+    assert "d0483b579f699f0487d6382fc38f3bc8a42e0190" in next_step
+    assert upstream["reproducible_next_step"] == next_step
+    assert "blocked" in upstream["reason"].lower()

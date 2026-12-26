@@ -331,7 +331,7 @@ contains a freshly verified candidate.
    is not permutation-global exactness.
 6. **Container isolation is ordinary Docker.** `--network none`, dropped capabilities and
    resource limits are applied, but this is not a hardened hostile-code boundary.
-7. **No benchmark adapters yet.** BulkPR-Bench, MCon4J and AST-Merging are milestone 3.
+7. **Only the opt-in `bulkpr` adapter exists** (local fixture, upstream blocked); MCon4J and AST-Merging are M3.
 8. **Wall-clock deadlines can cost reproducibility.** They are reported, not hidden.
 9. **Parallelism is limited to independent evaluation batches.** Beam levels and exact-mode
    sweeps submit capped batches of independent proposals, but the adaptive stage loop still

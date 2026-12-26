@@ -8,8 +8,9 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 REQUIRED_CASES: tuple[str, ...] = (
@@ -270,3 +271,119 @@ def serialize_fixtures(fixtures: dict[str, Any]) -> bytes:
     """Canonical, byte-stable JSON encoding of a fixture mapping."""
     text = json.dumps(fixtures, sort_keys=True, indent=2, ensure_ascii=True)
     return (text + "\n").encode("utf-8")
+
+
+BULKPR_ADAPTER = "bulkpr"
+BULKPR_FORMAT = "normalized-test-v1"
+BULKPR_POLICIES = ("incremental", "final")
+BULKPR_UPSTREAM: dict[str, Any] = {
+    "repository": "Eureka246/BulkPR-Bench-Release",
+    "url": "https://github.com/Eureka246/BulkPR-Bench-Release",
+    "commit": "d0483b579f699f0487d6382fc38f3bc8a42e0190",
+    "pinned_commit": "d0483b579f699f0487d6382fc38f3bc8a42e0190",
+    "licence": "CC BY 4.0",
+    "license": "CC BY 4.0",
+    "license_file": "LICENSE-DATA",
+    "protocol": "README",
+    "checksums": "CHECKSUMS.sha256",
+}
+BULKPR_NEXT_STEP = (
+    "git clone https://github.com/Eureka246/BulkPR-Bench-Release "
+    "benchmark-data/BulkPR-Bench-Release && git -C benchmark-data/BulkPR-Bench-Release "
+    "checkout d0483b579f699f0487d6382fc38f3bc8a42e0190 && "
+    "cd benchmark-data/BulkPR-Bench-Release && sha256sum -c CHECKSUMS.sha256"
+)
+
+
+def _bulkpr_require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def file_sha256(path: str | Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def validate_normalized_fixture(fixture: Any) -> dict[str, Any]:
+    r = _bulkpr_require
+    r(isinstance(fixture, dict), "normalized-test-v1 fixture must be an object")
+    version = fixture.get("schema_version")
+    r(isinstance(version, int) and not isinstance(version, bool) and version == 1,
+      "unsupported normalized-test-v1 schema_version")
+    cases = fixture.get("cases")
+    r(isinstance(cases, list) and bool(cases), "normalized-test-v1 cases must be non-empty")
+    seen: set[str] = set()
+    for index, case in enumerate(cases):
+        r(isinstance(case, dict), f"case {index} must be an object")
+        cid = case.get("id")
+        r(isinstance(cid, str) and bool(cid.strip()), f"case {index} has no id")
+        r(cid not in seen, f"duplicate case id {cid!r}")
+        seen.add(cid)
+        for key in ("repository", "base_sha"):
+            val = case.get(key)
+            r(isinstance(val, str) and bool(val.strip()), f"case {cid!r} missing {key}")
+        heads, oracle = case.get("pr_heads"), case.get("oracle")
+        r(isinstance(heads, (list, dict)) and bool(heads), f"case {cid!r} invalid pr_heads")
+        r(isinstance(case.get("public_gates"), list), f"case {cid!r} invalid public_gates")
+        r(case.get("policy") in BULKPR_POLICIES, f"case {cid!r} invalid policy")
+        r(isinstance(oracle, dict), f"case {cid!r} missing oracle")
+        opt = oracle.get("optimal_ids") if isinstance(oracle, dict) else None
+        r(isinstance(opt, list) and all(isinstance(x, str) for x in opt),
+          f"case {cid!r} invalid oracle.optimal_ids")
+        r(isinstance(oracle.get("hidden_gates"), list), f"case {cid!r} invalid hidden_gates")
+        r(oracle.get("hidden_marker") is not None, f"case {cid!r} missing hidden_marker")
+    return fixture
+
+
+def load_normalized_fixture(path: str | Path) -> dict[str, Any]:
+    fixture_path = Path(path)
+    r = _bulkpr_require
+    r(fixture_path.is_file(), f"normalized-test-v1 fixture not found: {fixture_path}")
+    try:
+        payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read normalized-test-v1 fixture: {error}") from error
+    return validate_normalized_fixture(payload)
+
+
+def bulkpr_candidates(case: Mapping[str, Any]) -> list[dict[str, Any]]:
+    case_id = str(case.get("id", "bulkpr"))
+    heads = case["pr_heads"]
+    items = heads.items() if isinstance(heads, Mapping) else enumerate(heads)
+    out: list[dict[str, Any]] = []
+    for key, entry in items:
+        if isinstance(entry, Mapping):
+            ident = str(entry.get("id") or entry.get("name") or entry.get("pr_id")
+                        or entry.get("ref") or entry.get("sha") or entry.get("head") or key)
+            sha = entry.get("sha") or entry.get("head_sha") or entry.get("head")
+            ref = entry.get("ref") or f"refs/heads/pr/{ident}"
+        else:
+            ident = str(key) if isinstance(heads, Mapping) else str(entry)
+            sha = entry if isinstance(heads, Mapping) else None
+            ref = f"refs/heads/pr/{ident}"
+        digest = str(sha) if sha else hashlib.sha256(f"{case_id}:{ident}".encode()).hexdigest()
+        out.append({"id": ident, "sha": digest, "ref": str(ref)})
+    return out
+
+
+def bulkpr_upstream_provenance(manifest: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    info = dict(BULKPR_UPSTREAM)
+    source = manifest.get("upstream") if isinstance(manifest, Mapping) else None
+    source = source if isinstance(source, Mapping) else {}
+    artifact = source.get("artifact") or source.get("artifact_path") or source.get("path")
+    expected = source.get("sha256") or source.get("checksum") or (
+        manifest.get("artifact_sha256") if isinstance(manifest, Mapping) else None)
+    reason = "blocked: upstream BulkPR-Bench-Release artifact is not present locally"
+    verified = False
+    if isinstance(artifact, str) and Path(artifact).is_file():
+        actual = file_sha256(artifact)
+        info["artifact_sha256"] = actual
+        want = str(expected or "").strip().lower().removeprefix("sha256:")
+        verified = bool(want) and want == actual
+        if not verified:
+            reason = f"upstream BulkPR-Bench-Release checksum mismatch: {want} != {actual}"
+    info.update(status="VERIFIED" if verified else "BLOCKED", blocked=not verified,
+                verified=verified, reason=None if verified else reason,
+                next_step=BULKPR_NEXT_STEP, next_steps=[BULKPR_NEXT_STEP],
+                reproducible_next_step=BULKPR_NEXT_STEP)
+    return info

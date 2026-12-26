@@ -133,17 +133,25 @@ ADAPTERS: dict[str, AlgorithmAdapter] = {
 }
 REGISTRY = ADAPTERS
 
+OPT_IN_ADAPTERS: dict[str, AlgorithmAdapter] = {
+    "bulkpr": _CallableAdapter("bulkpr", _run_fifo),
+}
+
 def adapter_names() -> tuple[str, ...]:
     return tuple(ADAPTERS)
+
+def opt_in_adapter_names() -> tuple[str, ...]:
+    return tuple(OPT_IN_ADAPTERS)
 
 def get_adapter(name: str) -> AlgorithmAdapter:
     key = name.strip().lower()
     if key == "exhaustive":
         key = "exact"
-    try:
+    if key in ADAPTERS:
         return ADAPTERS[key]
-    except KeyError as exc:
-        raise ValueError(f"unknown benchmark adapter {name!r}") from exc
+    if key in OPT_IN_ADAPTERS:
+        return OPT_IN_ADAPTERS[key]
+    raise ValueError(f"unknown benchmark adapter {name!r}")
 
 def snapshot_from_fixture(fixture: Mapping[str, Any]) -> Snapshot:
     case_id = str(fixture["case"])
@@ -292,7 +300,8 @@ def run_algorithm(
 run_adapter = run_case = run_algorithm
 
 __all__ = [
-    "ADAPTERS", "ALGORITHMS", "CACHE_MODES", "REGISTRY",
+    "ADAPTERS", "ALGORITHMS", "CACHE_MODES", "OPT_IN_ADAPTERS", "REGISTRY",
     "AdapterContext", "AlgorithmAdapter", "adapter_names", "execute_adapter",
-    "get_adapter", "run_adapter", "run_algorithm", "run_case", "snapshot_from_fixture",
+    "get_adapter", "opt_in_adapter_names", "run_adapter", "run_algorithm", "run_case",
+    "snapshot_from_fixture",
 ]
