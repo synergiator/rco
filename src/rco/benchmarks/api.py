@@ -82,6 +82,9 @@ def validate_bulkpr_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     licence = manifest.get("licence", manifest.get("license")) or (
         raw.get("licence", raw.get("license")) if isinstance(raw, dict) else None)
     _require(isinstance(licence, str) and bool(licence.strip()), "bulkpr missing licence")
+    raw_track = manifest.get("track")
+    _require(isinstance(raw_track, str) and raw_track in fx.BULKPR_TRACKS,
+             f"bulkpr manifest track {raw_track!r} invalid; expected one of {fx.BULKPR_TRACKS}")
     raw_policy = manifest.get("policy")
     raw_policy = raw_policy.get("policy") if isinstance(raw_policy, dict) else raw_policy
     policy = raw_policy.strip().lower() if isinstance(raw_policy, str) else ""
@@ -103,7 +106,8 @@ def validate_bulkpr_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
              and all(isinstance(name, str) for name in algorithms)
              and set(algorithms) <= SUPPORTED_ALGORITHMS, "bulkpr manifest algorithms invalid")
     return {"fixture_path": path, "fixture": fixture, "sha256": digest, "licence": licence,
-            "policy": policy, "seed": seed, "budget": budget, "algorithms": list(algorithms)}
+            "track": raw_track, "policy": policy, "seed": seed, "budget": budget,
+            "algorithms": list(algorithms)}
 
 
 def validate_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -280,6 +284,32 @@ def _bulkpr_scoring(output: Path, fixture: dict[str, Any],
     return score_frozen(witness, {"cases": truth})
 
 
+def _validate_bulkpr_oracle_aware(validated: dict[str, Any],
+                                  results: list[dict[str, Any]]) -> None:
+    optimal = {
+        str(case["id"]): [str(item) for item in case["oracle"]["optimal_ids"]]
+        for case in validated["fixture"]["cases"]
+    }
+    for row in results:
+        if str(row.get("status", "")).strip().upper() != "OPTIMAL":
+            continue
+        case_id = str(row.get("case"))
+        if case_id not in optimal:
+            raise ValueError(
+                f"oracle-aware validation failed: case {case_id!r} has no reference oracle")
+        expected = optimal[case_id]
+        selected = [str(item) for item in row.get("selected_ids") or []]
+        if selected != expected:
+            raise ValueError(
+                f"oracle-aware validation failed for case {case_id!r}: solver witness "
+                f"{selected!r} does not match reference optimal_ids {expected!r}")
+        lower = row.get("lower_bound")
+        if isinstance(lower, int) and not isinstance(lower, bool) and lower != len(expected):
+            raise ValueError(
+                f"oracle-aware validation failed for case {case_id!r}: OPTIMAL lower bound "
+                f"{lower} does not match reference optimum {len(expected)}")
+
+
 def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[str, Any]:
     validated = validate_bulkpr_manifest(manifest)
     cases = validated["fixture"]["cases"]
@@ -300,6 +330,8 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
             row.update(adapter=fx.BULKPR_ADAPTER, repository=repos[case_id],
                        policy=validated["policy"])
             results.append(row)
+    if validated["track"] == "oracle-aware":
+        _validate_bulkpr_oracle_aware(validated, results)
     cache_path.write_text(json.dumps(cache, indent=2, sort_keys=True), encoding="utf-8")
     scoring = _bulkpr_scoring(output, validated["fixture"], results)
     upstream = fx.bulkpr_upstream_provenance(manifest)
@@ -309,6 +341,7 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
         "suite": manifest.get("suite", fx.BULKPR_ADAPTER),
         "adapter": fx.BULKPR_ADAPTER, "format": fx.BULKPR_FORMAT, "mode": "offline",
         "seed": validated["seed"], "budget": validated["budget"],
+        "track": validated["track"],
         "policy": {"network": False, "ordering": validated["policy"],
                    "protocol": validated["policy"]},
         "licence": validated["licence"], "sha256": validated["sha256"],
@@ -319,7 +352,8 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
     }
     report = {
         "schema_version": REPORT_SCHEMA_VERSION, "adapter": fx.BULKPR_ADAPTER,
-        "format": fx.BULKPR_FORMAT, "status": "BLOCKED" if blocked else "COMPLETE",
+        "format": fx.BULKPR_FORMAT, "track": validated["track"],
+        "status": "BLOCKED" if blocked else "COMPLETE",
         "blocked": blocked, "next_step": upstream.get("next_step"), "upstream": upstream,
         "results": results, "provenance": provenance, "scoring": scoring,
         "frozen_score": scoring,
@@ -429,6 +463,7 @@ def _write_report_markdown(path: Path, report: dict[str, Any]) -> None:
         f"- manifest: {provenance.get('manifest', '')}",
         f"- suite: {provenance.get('suite', '')}",
         f"- mode: {provenance.get('mode', 'offline')}",
+        f"- track: {provenance.get('track', '')}",
         f"- budget: {provenance.get('budget', '')}",
         f"- seed: {provenance.get('seed', '')}",
         f"- cache: {provenance.get('cache_mode', '')} "

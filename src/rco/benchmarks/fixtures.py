@@ -276,6 +276,7 @@ def serialize_fixtures(fixtures: dict[str, Any]) -> bytes:
 BULKPR_ADAPTER = "bulkpr"
 BULKPR_FORMAT = "normalized-test-v1"
 BULKPR_POLICIES = ("incremental", "final")
+BULKPR_TRACKS = ("oracle-aware", "blind")
 BULKPR_UPSTREAM: dict[str, Any] = {
     "repository": "Eureka246/BulkPR-Bench-Release",
     "url": "https://github.com/Eureka246/BulkPR-Bench-Release",
