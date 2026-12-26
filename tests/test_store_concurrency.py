@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+import rco.store as store_module
 from rco.models import Candidate, Evaluation, Outcome
 from rco.store import Store
 
@@ -154,3 +156,84 @@ def test_interrupted_store_write_leaves_no_partial_row(tmp_path: Path, interrupt
         assert reopened.count_evaluations(SNAPSHOT_DIGEST) == 1
     finally:
         reopened.close()
+
+
+class _WalRefusingConnection:
+    """Refuse the WAL pragma a bounded number of times, then delegate to the real connection."""
+
+    def __init__(self, inner, refusals: int) -> None:
+        self.inner = inner
+        self.refusals = refusals
+        self.wal_attempts = 0
+
+    def execute(self, sql, *args, **kwargs):
+        if sql.strip().upper().startswith("PRAGMA JOURNAL_MODE=WAL"):
+            self.wal_attempts += 1
+            if self.refusals > 0:
+                self.refusals -= 1
+                raise sqlite3.OperationalError("database is locked")
+        return self.inner.execute(sql, *args, **kwargs)
+
+    def __setattr__(self, name, value):
+        if name in ("inner", "refusals", "wal_attempts"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self.inner, name, value)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_store_open_retries_a_concurrent_wal_switch_refusal(tmp_path, monkeypatch):
+    real_connect = sqlite3.connect
+    created = []
+
+    def connect(*args, **kwargs):
+        wrapper = _WalRefusingConnection(real_connect(*args, **kwargs), refusals=2)
+        created.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with Store(tmp_path / "state.sqlite3") as store:
+        assert created[0].wal_attempts == 3
+        journal = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert journal == "wal"
+        assert store.put_evaluation("seeded", SNAPSHOT_DIGEST, _evaluation(0)) is True
+
+
+def test_store_open_propagates_a_persistent_wal_lock_within_the_deadline(tmp_path, monkeypatch):
+    real_connect = sqlite3.connect
+    created = []
+
+    def connect(*args, **kwargs):
+        wrapper = _WalRefusingConnection(real_connect(*args, **kwargs), refusals=10_000)
+        created.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(store_module, "_WAL_LOCK_TIMEOUT_S", 0.05)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        Store(tmp_path / "state.sqlite3")
+    assert created[0].wal_attempts >= 1
+
+
+def test_store_open_propagates_non_lock_errors_without_retrying(tmp_path, monkeypatch):
+    real_connect = sqlite3.connect
+    created = []
+
+    class _Refusing(_WalRefusingConnection):
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().upper().startswith("PRAGMA JOURNAL_MODE=WAL"):
+                self.wal_attempts += 1
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+            return self.inner.execute(sql, *args, **kwargs)
+
+    def connect(*args, **kwargs):
+        wrapper = _Refusing(real_connect(*args, **kwargs), refusals=0)
+        created.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with pytest.raises(sqlite3.OperationalError, match="readonly database"):
+        Store(tmp_path / "state.sqlite3")
+    assert created[0].wal_attempts == 1
