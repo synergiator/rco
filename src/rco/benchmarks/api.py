@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -12,6 +13,11 @@ from rco.optimization import Relations, adaptive_search, exhaustive_search, gree
 
 ROOT = Path(__file__).resolve().parents[3]
 ALGORITHMS = ("fifo", "exhaustive", "adaptive")
+REPORT_COLUMNS = (
+    "case", "algorithm", "status", "verification_outcome", "selected_ids", "lower_bound",
+    "upper_bound", "oracle_optimum", "oracle_gap_percent", "evaluations", "cache_hits",
+    "cache_mode",
+)
 
 
 def _require(condition: bool, message: str) -> None:
@@ -162,4 +168,39 @@ def run_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[str, Any
               "cache_hits": sum(row["cache_hits"] for row in rows), "rows": rows}
     (output / "report.json").write_text(
         json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+    _write_report_csv(output / "report.csv", report)
+    _write_report_markdown(output / "report.md", report)
     return report
+
+
+def _cell(value: Any) -> str:
+    if isinstance(value, list):
+        return " ".join(str(item) for item in value)
+    return "null" if value is None else str(value)
+
+
+def _write_report_csv(path: Path, report: dict[str, Any]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=REPORT_COLUMNS)
+        writer.writeheader()
+        for row in report["rows"]:
+            writer.writerow({column: _cell(row.get(column)) for column in REPORT_COLUMNS})
+
+
+def _write_report_markdown(path: Path, report: dict[str, Any]) -> None:
+    lines = [
+        "# Benchmark report",
+        "",
+        f"- suite: {report['suite']}",
+        f"- mode: {report['mode']}",
+        f"- budget: {report['budget']}",
+        f"- seed: {report['seed']}",
+        f"- cache: {report['cache_mode']} ({report['cache_hits']} hits)",
+        "",
+        "| " + " | ".join(REPORT_COLUMNS) + " |",
+        "| " + " | ".join("---" for _ in REPORT_COLUMNS) + " |",
+    ]
+    for row in report["rows"]:
+        cells = [_cell(row.get(column)).replace("|", "\\|") for column in REPORT_COLUMNS]
+        lines.append("| " + " | ".join(cells) + " |")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
