@@ -1,4 +1,4 @@
-"""Optimizers: greedy baselines, sound-pruning exact search, and budgeted adaptive search.
+"""Optimizers: greedy baselines, scoped exact search, and budgeted adaptive search.
 
 The central correctness rule of this module: infeasibility is **not** monotone. A failing
 subset tells you about that subset only. Nothing here prunes a superset from a failing subset,
@@ -646,15 +646,16 @@ class SolveVerifyLearnState:
 
 @dataclass(slots=True)
 class OrderSpaceScope:
-    """Attempted-versus-theoretical order-space coverage for the explored subset.
+    """Attempted-versus-theoretical coverage of the declared generated search domain.
 
-    ``theoretical`` is the size of the admissible order space the policy declares for the
-    largest explored subset (``n!`` under permutation ordering when the subset is admissible,
-    one canonical order when admissible, zero when the declared relations exclude the subset).
-    ``attempted`` is how many distinct orders of that subset were actually generated for
-    evaluation. ``truncated`` is true only when an admissible subset's declared order space was
-    not fully covered; an inadmissible subset has an empty declared space and is never marked
-    truncated.
+    The generated search domain is the bounded set of distinct ordered candidates the declared
+    ordering policy actually enumerates for each admissible subset. ``theoretical`` is the full
+    declared order space for the largest explored subset (``n!`` under permutation ordering
+    when the subset is admissible, one canonical order, or the guided policy's generated bound).
+    ``attempted`` is the count actually generated or submitted for evaluation. ``truncated`` is
+    true when an admissible subset's declared order space was not fully covered; an inadmissible
+    subset has an empty declared space and is never marked truncated. A truncated scope permits
+    only a claim over the generated domain and never a permutation-space exhaustion claim.
     """
 
     attempted: int = 0
@@ -683,6 +684,51 @@ class OrderSpaceScope:
 
     def __contains__(self, key: object) -> bool:
         return key in self.to_dict()
+
+
+def _declared_generated_domain(config: RunConfig) -> dict[str, Any]:
+    """Declare the bounded order domain the ordering policy actually enumerates."""
+    ordering = config.optimization.ordering
+    if ordering is OrderingPolicy.CANONICAL:
+        limit = 1
+        semantics = "the canonical order of each admissible subset (1 declared order per subset)"
+    elif ordering is OrderingPolicy.GUIDED:
+        limit = config.optimization.guided_order.max_candidates
+        semantics = (
+            "the declared generated guided-order domain: at most "
+            f"{limit} unique orders per admissible subset (canonical, admissible reverse, "
+            "stable topological tie-breaks and seeded swap/insertion neighbourhood moves)"
+        )
+    else:
+        limit = config.optimization.max_permutations_per_subset
+        semantics = (
+            "the declared generated permutation-order domain: at most "
+            f"{limit} unique orders per admissible subset (canonical, reverse, then "
+            "seeded unique samples)"
+        )
+    return {
+        "ordering": str(ordering),
+        "per_subset_order_limit": limit,
+        "semantics": semantics,
+    }
+
+
+def _optimality_scope(config: RunConfig, order_space: OrderSpaceScope) -> str:
+    """Describe the generated domain and coverage count backing an OPTIMAL claim."""
+    domain = _declared_generated_domain(config)
+    scope = (
+        f"optimality claim scoped to {domain['semantics']}; "
+        f"generated order-space evidence covers {order_space.attempted} of "
+        f"{order_space.theoretical} theoretical orders for the explored subset"
+    )
+    if order_space.theoretical <= 0:
+        return scope + "; no order-space coverage count is available"
+    if order_space.truncated:
+        return (
+            scope
+            + "; coverage is truncated, so this is not a permutation-space exhaustion claim"
+        )
+    return scope + "; the count accounts for the explored subset's declared order space"
 
 
 @dataclass(slots=True)
@@ -718,6 +764,32 @@ class SearchResult:
     interaction_graph: dict[str, Any] = field(default_factory=dict)
     #: Attempted and theoretical order-space scope for the explored subset.
     order_space: OrderSpaceScope = field(default_factory=OrderSpaceScope)
+    _claim_scope: str = ""
+
+    @property
+    def claim_scope(self) -> str:
+        """Declared generated search domain scoping an OPTIMAL claim; empty otherwise."""
+        if self.status is not Status.OPTIMAL:
+            return ""
+        return self._claim_scope
+
+    @property
+    def optimality_claim(self) -> dict[str, Any] | None:
+        """Scoped optimality claim, or ``None`` when no OPTIMAL claim is made."""
+        if self.status is not Status.OPTIMAL:
+            return None
+        return {
+            "scope": self.claim_scope,
+            "attempted_orders": self.attempted_orders,
+            "theoretical_orders": self.theoretical_orders,
+            "order_space_truncated": self.order_space_truncated,
+        }
+
+    def mark_optimal(self, reason: str, *, config: RunConfig) -> None:
+        """Set OPTIMAL only with a claim explicitly scoped to the generated domain."""
+        self.status = Status.OPTIMAL
+        self.reason = reason
+        self._claim_scope = _optimality_scope(config, self.order_space)
 
     @property
     def attempted_orders(self) -> int:
@@ -834,7 +906,8 @@ def iter_permutations_of(
     Sampling uses a local seeded generator and a ``seen`` set, so it never materialises the
     factorial order space. ``max_size`` is accepted for backwards compatibility only: a large
     subset is sampled lazily up to the configured budget instead of silently degrading to
-    canonical-only.
+    canonical-only. The yielded orders are the generated domain for this subset; when the budget
+    is below the factorial count the domain is truncated and is never permutation-exhaustive.
     """
     del max_size
     base = tuple(ids)
@@ -991,9 +1064,13 @@ def _guided_order_candidates(
     *,
     graph: Any | None = None,
 ) -> list[tuple[str, ...]]:
-    """Bounded unique orders: canonical, admissible reverse, then dependency-respecting
-    topological orders whose tie-breaks may be ranked by ancestry/interaction evidence,
-    then seeded local swap/insertion moves around those promising orders."""
+    """Bounded unique orders forming the declared generated guided search domain.
+
+    The domain is canonical, admissible reverse, then dependency-respecting topological orders
+    whose tie-breaks may be ranked by ancestry/interaction evidence, then seeded local
+    swap/insertion neighbourhood moves around those promising orders, capped at
+    ``guided_order.max_candidates``. It is a bounded generated domain, not all permutations.
+    """
     cycles = relations.dependency_cycles(canonical)
     if cycles:
         raise ConfigError(_cycle_diagnostics(cycles))
@@ -1114,12 +1191,13 @@ def evaluate_subset(
     result: SearchResult,
     ledger: BudgetLedger | None = None,
 ) -> Evaluation | None:
-    """Evaluate the orders declared for one subset, stopping at the first PASS.
+    """Evaluate the generated orders declared for one subset, stopping at the first PASS.
 
     Under canonical ordering this is a single evaluation. Under permutation ordering it walks
-    the declared order list, so an alternative order can rescue an otherwise failing subset,
-    which is the point of that policy. Returns the last evaluation, or ``None`` when the subset
-    has no admissible order or the budget ran out before one could be evaluated.
+    the generated order list (bounded by the policy), so an alternative order can rescue an
+    otherwise failing subset, which is the point of that policy. Returns the last evaluation,
+    or ``None`` when the subset has no admissible order or the budget ran out before one could
+    be evaluated.
 
     Every candidate is reserved against the ledger *before* the evaluator is called, so a budget
     or deadline that runs out leaves the remaining orders unvisited rather than failed.
@@ -1421,17 +1499,20 @@ def exhaustive_search(
     batch: BatchEvaluatorFn | None = None,
     deadline: Callable[[], bool] | None = None,
 ) -> SearchResult:
-    """Reference optimiser: enumerate every admissible subset, cardinality descending.
+    """Reference optimiser over the declared generated search domain.
 
-    Deliberately simple and unused by the production path. Feasibility is not monotone, so a
-    failing subset never excludes its supersets: every size is enumerated.
+    Deliberately simple and unused by the production path. It enumerates every admissible
+    subset, cardinality descending, and for each subset only the ordered candidates generated by
+    ``order_candidates`` under the declared ordering policy and bounds. Feasibility is not
+    monotone, so a failing subset never excludes its supersets: every size is enumerated.
 
-    A size is *closed* only when every admissible candidate on its level failed conclusively.
-    An inconclusive outcome (timeout, infrastructure failure, flaky, unresolved) leaves that size
-    open, so a pass found below it is a feasible incumbent whose upper bound is the largest open
-    size -- never OPTIMAL. An inconclusive candidate on the same level as the pass does not open
-    anything: that size is already achieved by the pass, and everything above it was closed
-    separately. INFEASIBLE is claimed only when the whole space produced conclusive failures.
+    A size is *closed* only when every candidate generated for that level in the declared
+    generated search domain failed conclusively. An inconclusive outcome (timeout,
+    infrastructure failure, flaky, unresolved) leaves that size open, so a pass found below it
+    is a feasible incumbent whose upper bound is the largest open size -- never OPTIMAL. An
+    inconclusive candidate on the same level as the pass does not open anything: that size is
+    already achieved by the pass, and everything above it was closed separately. INFEASIBLE is
+    claimed only when the declared generated search domain produced conclusive failures.
 
     The evaluation budget (``optimization.max_evaluations``) and the optional ``deadline`` are
     honoured here as in the adaptive search. Stopping early leaves the unvisited levels open:
@@ -1439,9 +1520,11 @@ def exhaustive_search(
     whether the budget ran out, and ``deadline_reached`` says whether the clock stopped it. An
     unvisited candidate is never recorded as a failure.
 
-    Under ``permutation`` ordering each subset contributes the orders allowed by
-    ``max_permutations_per_subset`` and ``max_permutation_size``; the resulting optimality claim
-    is therefore exactness over *that sampled order space*, not over all permutations.
+    Under ``permutation`` ordering each subset contributes at most
+    ``max_permutations_per_subset`` generated orders (and ``max_permutation_size`` is a legacy
+    compatibility field). The resulting optimality claim is scoped to that generated order
+    domain, not to the full factorial permutation space unless the coverage count proves the
+    generated domain covers the whole space.
     """
     evaluate = checked_evaluator(evaluate)
     canonical = snapshot.canonical(ids)
@@ -1457,8 +1540,8 @@ def exhaustive_search(
             source=BoundSource.EXHAUSTIVE,
             value=n,
             detail=(
-                "exhaustive sweep: the reference enumerates every admissible subset, so its "
-                "own sweep certifies the bound"
+                "exhaustive sweep: the reference enumerates every admissible subset within "
+                "its declared generated search domain, so its own sweep certifies the bound"
             ),
         ),
     )
@@ -1519,25 +1602,37 @@ def exhaustive_search(
                     result.upper_bound = upper
                     result.status = Status.FEASIBLE
                     result.reason = (
-                        f"passing candidate of size {size}; cardinality {upper} was left "
-                        "unresolved, so optimality is not proven"
+                        f"passing candidate of size {size} in the declared generated search "
+                        f"domain; cardinality {upper} was left unresolved, so optimality "
+                        "within that domain is not proven"
                     )
                     result.bound = BoundAssessment(
                         source=BoundSource.EXHAUSTIVE,
                         value=upper,
                         detail=(
                             f"cardinality {upper} was not closed (inconclusive or unvisited) "
-                            "and stays open; smaller cardinalities were excluded"
+                            "in the declared generated search domain and stays open; smaller "
+                            "cardinalities were excluded"
                         ),
                     )
                 else:
                     result.upper_bound = size
-                    result.status = Status.OPTIMAL
-                    result.reason = f"exhaustive sweep found a passing candidate of size {size}"
+                    result.mark_optimal(
+                        f"exhaustive sweep found a passing candidate of size {size} in the "
+                        "declared generated search domain; every larger generated candidate "
+                        "was excluded",
+                        config=config,
+                    )
                     result.bound = BoundAssessment(
                         source=BoundSource.EXHAUSTIVE,
                         value=size,
-                        detail="all larger cardinalities were excluded before this pass",
+                        detail=(
+                            "all larger candidates in the declared generated search domain "
+                            "were excluded before this pass "
+                            f"({result.order_space.attempted} of "
+                            f"{result.order_space.theoretical} orders covered for the "
+                            "explored subset)"
+                        ),
                     )
                 return result
             if not probe.conclusive_failure:
@@ -1572,7 +1667,10 @@ def exhaustive_search(
         return result
     result.status = Status.INFEASIBLE
     result.upper_bound = 0
-    result.reason = "every admissible non-empty subset failed conclusively"
+    result.reason = (
+        "every non-empty admissible subset in the declared generated search domain failed "
+        "conclusively"
+    )
     return result
 
 
@@ -1594,7 +1692,8 @@ def delta_debug(
     """Minimise an observed failing set, keeping a conclusive failure at every step.
 
     The output is not a proven universally-incompatible group; it is evidence that "this exact
-    set fails in the declared orders". It is recorded as a no-good over exactly that set.
+    set fails in the declared generated orders". It is recorded as a no-good over exactly that
+    set.
 
     Every probe is reserved from ``ledger`` first. A probe the budget cannot pay for is not
     submitted and not interpreted: the minimisation simply stops at the last conclusive failure.
@@ -1842,7 +1941,9 @@ def adaptive_search(
 
     Milestone 1 scope: whole-set probe, greedy incumbents over alternative orders, seeded
     random subsets and delta-debugging evidence. No constraint solver and no proof of
-    optimality beyond what conclusive evidence supports.
+    optimality beyond what conclusive evidence supports inside the declared generated search
+    domain. Any OPTIMAL result carries a ``claim_scope`` limited to that domain and its
+    order-space coverage count; an unproven or budget-truncated run makes no exhaustion claim.
 
     The certified bound is computed from declared relations and conclusive evidence only. A
     CP-SAT model is used when ``optimization.solver.enabled`` is set; otherwise the matching
@@ -2016,7 +2117,7 @@ def adaptive_search(
         progress.mark_frontier(pending=False)
         persist()
 
-    # 1. Whole eligible set first: a pass here is optimal under the declared policy.
+    # 1. Whole eligible set first: a pass here is optimal within the declared generated domain.
     checkpoint("whole_set_probe")
     whole = [pr for pr in canonical if pr not in relations.must_exclude]
     if whole and relations.admissible(whole) and not spent():
@@ -2032,14 +2133,18 @@ def adaptive_search(
         if probe is not None and probe.passed:
             result.adopt(probe)
             result.upper_bound = result.lower_bound
-            result.status = Status.OPTIMAL
+            result.mark_optimal(
+                "the entire eligible set verified; optimality is scoped to the declared "
+                "generated search domain",
+                config=config,
+            )
             result.stop_reason = "finished"
-            result.reason = "the entire eligible set verified"
             return result
         if probe is not None and probe.conclusive_failure and len(whole) > 1:
             result.notes.append(
-                "whole-set probe failed conclusively in every declared order; feasibility is "
-                "not monotone, so no subset is excluded by this observation"
+                "whole-set probe failed conclusively in every order generated for the declared "
+                "search domain; feasibility is not monotone, so no subset is excluded by this "
+                "observation"
             )
             minimised = delta_debug(
                 whole,
@@ -2053,7 +2158,7 @@ def adaptive_search(
                 {
                     "kind": "observed_failure",
                     "prs": list(minimised),
-                    "scope": "this exact set in the declared orders",
+                    "scope": "this exact set in the declared generated order domain",
                     "excludes": "exactly this assignment",
                 }
             )
@@ -2195,8 +2300,11 @@ def adaptive_search(
                 )
         result.bound = revisited
     if result.lower_bound == result.upper_bound and result.incumbent is not None:
-        result.status = Status.OPTIMAL
-        result.reason = "certified bound met by a verified incumbent"
+        result.mark_optimal(
+            "verified incumbent meets the certified bound; optimality is scoped to the "
+            "declared generated search domain",
+            config=config,
+        )
     elif result.incumbent is not None:
         exhausted = budget > 0 and result.evaluations >= budget
         result.status = Status.BUDGET_EXHAUSTED if exhausted else Status.FEASIBLE
