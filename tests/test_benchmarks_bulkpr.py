@@ -40,6 +40,7 @@ def _write_manifest(tmp_path: Path, fixture: dict | None = None,
     digest = hashlib.sha256(raw).hexdigest()
     manifest = {
         "version": 1, "adapter": "bulkpr", "format": "normalized-test-v1",
+        "track": "oracle-aware",
         "offline": True, "mode": "offline", "fixture": str(path), "sha256": digest,
         "licence": "CC BY 4.0", "policy": payload["cases"][0]["policy"],
         "seed": 17, "budget": 8,
@@ -137,3 +138,46 @@ def test_scoring_accepts_oracle_order_and_empty_base_order(tmp_path):
     assert rows["adaptive"]["status"] == "OPTIMAL"
     assert rows["fifo"]["order"] == []
     assert rows["fifo"]["status"] == "UNKNOWN"
+
+
+def test_track_is_echoed_for_both_supported_tracks(tmp_path):
+    for track in ("oracle-aware", "blind"):
+        manifest, _ = _write_manifest(tmp_path, track=track)
+        output_dir = tmp_path / f"results-{track}"
+        report = run_manifest(manifest, output_dir=output_dir)
+        assert report["track"] == track
+        assert report["provenance"]["track"] == track
+        stored = json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
+        assert stored["track"] == track
+
+
+def test_missing_or_unknown_track_is_rejected(tmp_path):
+    manifest, _ = _write_manifest(tmp_path)
+    missing = dict(manifest)
+    missing.pop("track")
+    with pytest.raises(ValueError, match="track"):
+        run_manifest(missing, output_dir=tmp_path / "missing")
+    for bad in ("unknown", "", None, "ORACLE-AWARE", "blind "):
+        manifest, _ = _write_manifest(tmp_path, track=bad)
+        with pytest.raises(ValueError, match="track"):
+            run_manifest(manifest, output_dir=tmp_path / "bad")
+
+
+def test_oracle_aware_rejects_solver_witness_mismatch(tmp_path, monkeypatch):
+    manifest, _ = _write_manifest(tmp_path)
+    from rco.benchmarks import api as benchmark_api
+
+    def wrong_witness(fixture, algorithm, *, budget, seed, ordering, cache, cache_mode):
+        return {
+            "case": fixture["case"], "algorithm": algorithm, "status": "OPTIMAL",
+            "verification_outcome": "PASS", "verification_coverage": None,
+            "selected_ids": ["pr-a"], "lower_bound": 1, "upper_bound": 2,
+            "oracle_optimum": 2, "oracle_gap_percent": 50.0, "evaluations": 1,
+            "cpu_seconds": 0.0, "elapsed_seconds": 0.0, "cache_mode": cache_mode,
+            "cache_hits": 0, "tree_sha": None, "budget": budget, "derived": False,
+            "reasons": {"verification_coverage": "", "tree_sha": ""},
+        }
+
+    monkeypatch.setattr(benchmark_api, "_run_case", wrong_witness)
+    with pytest.raises(ValueError, match="oracle-aware validation failed.*optimal_ids"):
+        run_manifest(manifest, output_dir=tmp_path / "results")
