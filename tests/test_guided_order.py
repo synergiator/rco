@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from rco import git_ops
@@ -18,6 +20,7 @@ from rco.models import Status
 from rco.optimization import (
     Relations,
     adaptive_search,
+    exhaustive_search,
     order_candidates,
     seeded_local_order_search,
     stable_topological_order,
@@ -202,4 +205,59 @@ def test_seeded_local_orders_on_real_git_snapshot(repo_factory):
     assert first == second and len(first) > 1 and len(first) <= 6
     assert first[0] == snapshot.canonical_ids
     assert len(first) == len(set(first))
+
+
+def test_permutation_optimum_claim_is_scoped_to_generated_domain():
+    ids = ["1", "2", "3"]
+    snapshot = snapshot_of(ids)
+    config = guided_config(ordering="permutation", max_permutations_per_subset=1)
+    result = adaptive_search(
+        snapshot.canonical_ids, snapshot=snapshot, config=config,
+        evaluate=Oracle([snapshot.canonical_ids]), relations=Relations(),
+    )
+    assert result.status is Status.OPTIMAL
+    assert result.order_space_truncated is True
+    claim = result.optimality_claim
+    assert claim is not None
+    assert claim["scope"] == result.claim_scope
+    assert claim["attempted_orders"] == 1
+    assert claim["theoretical_orders"] == math.factorial(len(ids))
+    assert claim["order_space_truncated"] is True
+    assert "declared generated permutation-order domain" in result.claim_scope
+    assert "1 of 6" in result.claim_scope
+    assert "not a permutation-space exhaustion claim" in result.claim_scope
+    assert "all permutations" not in result.claim_scope.lower()
+
+
+def test_canonical_optimum_claim_names_declared_domain_and_counts():
+    ids = ["1", "2", "3"]
+    snapshot = snapshot_of(ids)
+    config = guided_config(ordering="canonical")
+    result = adaptive_search(
+        snapshot.canonical_ids, snapshot=snapshot, config=config,
+        evaluate=Oracle([snapshot.canonical_ids]), relations=Relations(),
+    )
+    assert result.status is Status.OPTIMAL
+    assert result.optimality_claim == {
+        "scope": result.claim_scope,
+        "attempted_orders": 1,
+        "theoretical_orders": 1,
+        "order_space_truncated": False,
+    }
+    assert "canonical order of each admissible subset" in result.claim_scope
+    assert "1 of 1" in result.claim_scope
+    assert "all permutations" not in result.claim_scope.lower()
+
+
+def test_unproven_results_make_no_optimality_or_exhaustion_claim():
+    ids = ["1", "2", "3", "4"]
+    snapshot = snapshot_of(ids)
+    config = guided_config(ordering="canonical", max_evaluations=1)
+    result = exhaustive_search(
+        snapshot.canonical_ids, snapshot=snapshot, config=config,
+        evaluate=Oracle(), relations=Relations(),
+    )
+    assert result.status is Status.UNKNOWN
+    assert result.claim_scope == ""
+    assert result.optimality_claim is None
 
