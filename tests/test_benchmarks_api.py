@@ -93,15 +93,15 @@ def test_report_json_matches_returned_dict_and_csv_markdown_are_written(tmp_path
     assert csv_path.is_file()
     with csv_path.open(encoding="utf-8", newline="") as handle:
         csv_rows = list(csv.DictReader(handle))
-    assert len(csv_rows) == len(report["rows"])
+    assert len(csv_rows) == len(report["results"])
     assert [(row["case"], row["algorithm"]) for row in csv_rows] == [
-        (row["case"], row["algorithm"]) for row in report["rows"]
+        (row["case"], row["algorithm"]) for row in report["results"]
     ]
 
     markdown_path = output_dir / "report.md"
     assert markdown_path.is_file()
     markdown = markdown_path.read_text(encoding="utf-8")
-    for row in report["rows"]:
+    for row in report["results"]:
         assert row["case"] in markdown
     assert "verification_outcome" in markdown
 
@@ -114,7 +114,7 @@ def test_budget_outcome_status_and_oracle_gap_invariants(tmp_path) -> None:
     manifest["algorithms"] = ["fifo", "adaptive"]
     manifest["budget"] = 8
     report = run_manifest(manifest, output_dir=tmp_path / "results")
-    rows = report["rows"]
+    rows = report["results"]
 
     assert rows
     for row in rows:
