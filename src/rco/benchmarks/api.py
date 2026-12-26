@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import platform
+import shutil
 import time
 from importlib import metadata
 from pathlib import Path
@@ -264,8 +265,116 @@ def _bulkpr_standard_fixture(case: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _bulkpr_scoring(output: Path, fixture: dict[str, Any],
-                    results: list[dict[str, Any]]) -> dict[str, Any]:
+_BLIND_FORBIDDEN_TOKENS: tuple[str, ...] = (
+    "NEVER-EXPOSE-HIDDEN-ORACLE-123", "optimal_ids", "hidden_gates", "hidden_marker",
+)
+_BLIND_OMIT = object()
+
+
+def _bulkpr_hidden_secrets(fixture: dict[str, Any]) -> tuple[str, ...]:
+    secrets: list[str] = []
+    for case in fixture.get("cases", []):
+        oracle = case.get("oracle") if isinstance(case, dict) else None
+        if isinstance(oracle, dict):
+            marker = oracle.get("hidden_marker")
+            if isinstance(marker, str) and marker.strip():
+                secrets.append(marker)
+    return tuple(dict.fromkeys(secrets))
+
+
+def _blind_public_value(value: Any, secrets: tuple[str, ...]) -> Any:
+    tokens = (*_BLIND_FORBIDDEN_TOKENS, *secrets)
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if any(token in str(key) for token in tokens):
+                continue
+            safe = _blind_public_value(item, secrets)
+            if safe is not _BLIND_OMIT:
+                cleaned[str(key)] = safe
+        return cleaned
+    if isinstance(value, list):
+        items = [_blind_public_value(item, secrets) for item in value]
+        return [item for item in items if item is not _BLIND_OMIT]
+    if isinstance(value, str) and any(token in value for token in tokens):
+        return _BLIND_OMIT
+    return value
+
+
+def _bulkpr_public_case(case: dict[str, Any], secrets: tuple[str, ...]) -> dict[str, Any]:
+    public: dict[str, Any] = {
+        "id": str(case["id"]),
+        "repository": str(case["repository"]),
+        "base_sha": str(case["base_sha"]),
+        "pr_heads": case["pr_heads"],
+        "public_gates": list(case["public_gates"]),
+        "policy": case["policy"],
+    }
+    if "base_ref" in case:
+        public["base_ref"] = case["base_ref"]
+    metadata = case.get("metadata")
+    if isinstance(metadata, dict):
+        cleaned = _blind_public_value(metadata, secrets)
+        if isinstance(cleaned, dict) and cleaned:
+            public["metadata"] = cleaned
+    return public
+
+
+def _assert_bulkpr_public_input_clean(public_root: Path,
+                                      secrets: tuple[str, ...]) -> None:
+    tokens = (*_BLIND_FORBIDDEN_TOKENS, *secrets)
+    for path in sorted(p for p in public_root.rglob("*") if p.is_file()):
+        content = path.read_text(encoding="utf-8", errors="replace")
+        if any(token and token in content for token in tokens):
+            raise ValueError(
+                f"blind public input contains forbidden hidden oracle data: {path}")
+
+
+def _materialize_bulkpr_public_input(public_root: Path, manifest: dict[str, Any],
+                                     validated: dict[str, Any]) -> dict[str, Any]:
+    secrets = _bulkpr_hidden_secrets(validated["fixture"])
+    cases = [
+        _bulkpr_public_case(case, secrets) for case in validated["fixture"]["cases"]
+    ]
+    metadata: dict[str, Any] = {
+        "suite": manifest.get("suite", fx.BULKPR_ADAPTER),
+        "licence": validated["licence"],
+        "seed": validated["seed"],
+        "budget": validated["budget"],
+        "policy": validated["policy"],
+        "algorithms": list(validated["algorithms"]),
+    }
+    raw_metadata = manifest.get("metadata")
+    if isinstance(raw_metadata, dict):
+        cleaned = _blind_public_value(raw_metadata, secrets)
+        if isinstance(cleaned, dict):
+            metadata.update(cleaned)
+    payload = {
+        "schema_version": 1,
+        "adapter": fx.BULKPR_ADAPTER,
+        "format": fx.BULKPR_FORMAT,
+        "track": "blind",
+        "metadata": metadata,
+        "cases": cases,
+    }
+    if public_root.exists():
+        shutil.rmtree(public_root)
+    public_root.mkdir(parents=True, exist_ok=True)
+    path = public_root / "public-manifest.json"
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _assert_bulkpr_public_input_clean(public_root, secrets)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _bulkpr_blind_fixture(case: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "case": str(case["id"]),
+        "base": {"sha": str(case["base_sha"]), "passes": True},
+        "candidates": fx.bulkpr_candidates(case),
+    }
+
+
+def _bulkpr_truth(fixture: dict[str, Any]) -> dict[str, Any]:
     truth: dict[str, Any] = {}
     for case in fixture["cases"]:
         case_id = str(case["id"])
@@ -279,9 +388,23 @@ def _bulkpr_scoring(output: Path, fixture: dict[str, Any],
             passing.add(())
         truth[case_id] = {"ids": ids, "oracle_optimum": len(optimal),
                           "passing_orders": [list(o) for o in sorted(passing)]}
+    return {"cases": truth}
+
+
+def _freeze_bulkpr_witness(output: Path, results: list[dict[str, Any]]) -> Path:
     witness = output / "frozen_witness.json"
     witness.write_text(json.dumps({"rows": results}, indent=2, sort_keys=True), encoding="utf-8")
-    return score_frozen(witness, {"cases": truth})
+    return witness
+
+
+def _score_bulkpr_witness(witness: Path, fixture: dict[str, Any]) -> dict[str, Any]:
+    return score_frozen(witness, _bulkpr_truth(fixture))
+
+
+def _bulkpr_scoring(output: Path, fixture: dict[str, Any],
+                    results: list[dict[str, Any]]) -> dict[str, Any]:
+    witness = _freeze_bulkpr_witness(output, results)
+    return _score_bulkpr_witness(witness, fixture)
 
 
 def _validate_bulkpr_oracle_aware(validated: dict[str, Any],
@@ -313,10 +436,20 @@ def _validate_bulkpr_oracle_aware(validated: dict[str, Any],
 def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[str, Any]:
     validated = validate_bulkpr_manifest(manifest)
     cases = validated["fixture"]["cases"]
-    fixtures = {str(case["id"]): _bulkpr_standard_fixture(case) for case in cases}
     repos = {str(case["id"]): str(case["repository"]) for case in cases}
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
+    public_input_path: Path | None = None
+    if validated["track"] == "blind":
+        public_root = output.parent / f"{output.name}-public-input"
+        public_payload = _materialize_bulkpr_public_input(public_root, manifest, validated)
+        public_input_path = public_root
+        fixtures = {
+            str(case["id"]): _bulkpr_blind_fixture(case)
+            for case in public_payload["cases"]
+        }
+    else:
+        fixtures = {str(case["id"]): _bulkpr_standard_fixture(case) for case in cases}
     cache_path = output / "benchmark-cache.json"
     raw_cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.is_file() else {}
     cache = dict(raw_cache) if isinstance(raw_cache, dict) else {}
@@ -329,11 +462,17 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
                 ordering="canonical", cache=cache, cache_mode=cache_mode)
             row.update(adapter=fx.BULKPR_ADAPTER, repository=repos[case_id],
                        policy=validated["policy"])
+            if validated["track"] == "blind":
+                row["upper_bound"] = max(
+                    int(row["upper_bound"]), len(fixtures[case_id]["candidates"])
+                )
             results.append(row)
     if validated["track"] == "oracle-aware":
         _validate_bulkpr_oracle_aware(validated, results)
     cache_path.write_text(json.dumps(cache, indent=2, sort_keys=True), encoding="utf-8")
-    scoring = _bulkpr_scoring(output, validated["fixture"], results)
+    witness = _freeze_bulkpr_witness(output, results)
+    witness_frozen_before_scoring = witness.is_file()
+    scoring = _score_bulkpr_witness(witness, validated["fixture"])
     upstream = fx.bulkpr_upstream_provenance(manifest)
     blocked = bool(upstream.get("blocked"))
     provenance = {
@@ -350,14 +489,23 @@ def _run_bulkpr_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[
         "upstream": upstream, "cache_mode": cache_mode,
         "cache_hits": sum(row["cache_hits"] for row in results),
     }
-    report = {
+    report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION, "adapter": fx.BULKPR_ADAPTER,
         "format": fx.BULKPR_FORMAT, "track": validated["track"],
         "status": "BLOCKED" if blocked else "COMPLETE",
         "blocked": blocked, "next_step": upstream.get("next_step"), "upstream": upstream,
+        "output_dir": str(output),
+        "public_input_path": str(public_input_path) if public_input_path is not None else None,
+        "witness_frozen_before_scoring": witness_frozen_before_scoring,
         "results": results, "provenance": provenance, "scoring": scoring,
         "frozen_score": scoring,
     }
+    if public_input_path is not None:
+        report["public_input_check"] = {
+            "method": "byte-scan",
+            "scope": "public input file contents only",
+            "passed": True,
+        }
     (output / "report.json").write_text(
         json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
     _write_report_csv(output / "report.csv", report)
