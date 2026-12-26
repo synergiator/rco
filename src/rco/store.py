@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import replace
@@ -155,6 +156,10 @@ def _prefix_object_valid(repo_path: str, commit: str, tree: str) -> bool:
     return resolved.returncode == 0 and resolved.stdout.strip() == tree
 
 
+#: How long the WAL switch keeps retrying a concurrent opener's transient lock refusal.
+_WAL_LOCK_TIMEOUT_S = 30.0
+
+
 class Store:
     """Thin transactional wrapper around one SQLite database file.
 
@@ -171,11 +176,30 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.isolation_level = None
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=30000")
+            self._enable_wal()
             self._conn.executescript(SCHEMA)
         with self._write():
             self._migrate()
+
+    def _enable_wal(self) -> None:
+        """Switch the database to WAL, tolerating a concurrent opener's switch.
+
+        SQLite's journal-mode change can return ``database is locked`` immediately (the busy
+        timeout does not apply while another connection is changing the journal mode or holds
+        the schema lock at a fresh-database open). Two ``Store`` instances opened at the same
+        time on the same path would otherwise let one constructor fail the WAL pragma.
+        Retry within the busy-timeout budget instead of giving up on the first refusal.
+        """
+        deadline = time.monotonic() + _WAL_LOCK_TIMEOUT_S
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if "database is locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
