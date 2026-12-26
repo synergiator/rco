@@ -33,8 +33,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print(f"benchmark {report['suite']}: rows={len(report['rows'])} "
-              f"cache={report['cache_mode']} hits={report['cache_hits']}")
+        provenance = report.get("provenance", {})
+        print(f"benchmark {provenance.get('suite', '')}: results={len(report['results'])} "
+              f"cache={provenance.get('cache_mode')} hits={provenance.get('cache_hits')}")
     return 0
 
 

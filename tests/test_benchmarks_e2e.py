@@ -20,7 +20,7 @@ def _manifest() -> dict:
 
 def _logical(report: dict) -> dict:
     rows = {}
-    for row in report["rows"]:
+    for row in report["results"]:
         key = (row["case"], row["algorithm"])
         assert key not in rows
         rows[key] = tuple(tuple(row[f]) if isinstance(row[f], list) else row[f]
@@ -56,12 +56,12 @@ def test_smoke_run_is_offline_deterministic_and_sound(tmp_path, monkeypatch):
     cold = run_manifest(manifest, output_dir=tmp_path / "results")
     warm = run_manifest(manifest, output_dir=tmp_path / "results")
     fresh = run_manifest(manifest, output_dir=tmp_path / "fresh")
-    assert cold["cache_mode"] == "cold"
-    assert warm["cache_mode"] == "warm" and warm["cache_hits"] > 0
+    assert cold["provenance"]["cache_mode"] == "cold"
+    assert warm["provenance"]["cache_mode"] == "warm" and warm["provenance"]["cache_hits"] > 0
     assert _logical(cold) == _logical(warm) == _logical(fresh)
-    assert {row["case"] for row in cold["rows"]} == set(REQUIRED_CASES)
-    assert {row["algorithm"] for row in cold["rows"]} == set(manifest["algorithms"])
-    for row in cold["rows"]:
+    assert {row["case"] for row in cold["results"]} == set(REQUIRED_CASES)
+    assert {row["algorithm"] for row in cold["results"]} == set(manifest["algorithms"])
+    for row in cold["results"]:
         assert row["evaluations"] <= 64
         assert row["verification_outcome"] != row["status"]
         oracle = row["oracle_optimum"]
@@ -72,7 +72,7 @@ def test_smoke_run_is_offline_deterministic_and_sound(tmp_path, monkeypatch):
         if row["status"] == "OPTIMAL":
             assert row["lower_bound"] == oracle
         assert (row["oracle_gap_percent"] is None) == (oracle == 0)
-    rows = cold["rows"]
+    rows = cold["results"]
     assert any(r["oracle_optimum"] == 0 for r in rows)
     unsupported = [r for r in rows if r["verification_outcome"] == "UNSUPPORTED"]
     assert unsupported and all(r["status"] != "PASS" for r in unsupported)
@@ -83,8 +83,8 @@ def test_cli_smoke_run_is_offline_and_scorer_rejects_false_optimality(
     _forbid_network(monkeypatch)
     assert main(["--output-dir", str(tmp_path / "out"), "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["suite"] == "smoke"
-    assert {row["case"] for row in report["rows"]} == set(REQUIRED_CASES)
+    assert report["provenance"]["suite"] == "smoke"
+    assert {row["case"] for row in report["results"]} == set(REQUIRED_CASES)
     witness = tmp_path / "witness.json"
     good = {"status": "OPTIMAL", "selected_ids": ["p2"], "lower_bound": 1, "upper_bound": 1}
     witness.write_text(json.dumps(good), encoding="utf-8")
