@@ -314,3 +314,92 @@ def test_incompatible_rolling_and_order_requirements_are_recorded_not_approximat
         assert row["evaluations"] == 0 and row["selected_ids"] == []
         assert expected <= {item["requirement"] for item in row["incompatibilities"]}
         assert any("incompatible BulkPR requirement" in note for note in row.get("notes", []))
+
+
+def _write_upstream_artifact(tmp_path: Path, *, pin: bool = True,
+                             commit: str | None = None) -> dict:
+    artifact = tmp_path / "BulkPR-Bench-Release.tar.gz"
+    artifact.write_bytes(b"pinned upstream artifact placeholder\n")
+    upstream: dict = {
+        "artifact": str(artifact),
+        "commit": commit or BULKPR_UPSTREAM["pinned_commit"],
+    }
+    if pin:
+        upstream["sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    return upstream
+
+
+def _write_official_scorer(tmp_path: Path, *, pin: bool = True) -> dict:
+    scorer = tmp_path / "official_scorer.py"
+    scorer.write_text("print('official scorer placeholder')\n", encoding="utf-8")
+    entry: dict = {"path": str(scorer)}
+    if pin:
+        entry["sha256"] = hashlib.sha256(scorer.read_bytes()).hexdigest()
+    return entry
+
+
+def _assert_extras_separate(report: dict) -> None:
+    assert "official_metrics" in report and "certified_bounds" in report
+    assert report["official_metrics"] is not report["certified_bounds"]
+    certified = report["certified_bounds"]
+    assert certified["source"] == "rco"
+    assert len(certified["bounds"]) == len(report["results"])
+    for bound, row in zip(certified["bounds"], report["results"], strict=True):
+        assert bound["source"] == "rco"
+        assert bound["case"] == row["case"] and bound["algorithm"] == row["algorithm"]
+        assert (bound["lower_bound"], bound["upper_bound"]) == (
+            row["lower_bound"], row["upper_bound"])
+    assert "official" not in json.dumps(certified).lower()
+
+
+def test_report_extras_populated_only_with_official_scorer_and_pinned_artifact(tmp_path):
+    upstream = _write_upstream_artifact(tmp_path, pin=True)
+    scorer = _write_official_scorer(tmp_path, pin=True)
+    manifest, _ = _write_manifest(tmp_path, upstream=upstream, official_scorer=scorer)
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+
+    _assert_extras_separate(report)
+    official = report["official_metrics"]
+    certified = report["certified_bounds"]
+    assert official["status"] == "AVAILABLE"
+    assert official["available"] is True and official["blocked"] is False
+    assert official["populated"] is True and official["metrics"]
+    assert official["upstream"]["artifact_sha256"] == upstream["sha256"]
+    assert official is not certified
+    assert "official" not in json.dumps(certified).lower()
+
+
+def test_report_extras_blocked_when_official_scorer_missing(tmp_path):
+    upstream = _write_upstream_artifact(tmp_path, pin=True)
+    manifest, _ = _write_manifest(tmp_path, upstream=upstream)
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+
+    _assert_extras_separate(report)
+    official = report["official_metrics"]
+    assert official["status"] == "BLOCKED"
+    assert official["blocked"] is True and official["available"] is False
+    assert official["populated"] is False and official["score_claimed"] is False
+    assert official["metrics"] == {}
+    assert "official BulkPR scorer" in official["reason"]
+
+
+@pytest.mark.parametrize("case", ["unpinned", "wrong_commit", "missing_artifact"])
+def test_report_extras_blocked_when_upstream_artifact_not_pinned(tmp_path, case):
+    scorer = _write_official_scorer(tmp_path, pin=True)
+    if case == "unpinned":
+        upstream = _write_upstream_artifact(tmp_path, pin=False)
+    elif case == "wrong_commit":
+        upstream = _write_upstream_artifact(tmp_path, pin=True, commit="0" * 40)
+    else:
+        upstream = {"artifact": str(tmp_path / "absent.tar.gz"),
+                    "sha256": "a" * 64,
+                    "commit": BULKPR_UPSTREAM["pinned_commit"]}
+    manifest, _ = _write_manifest(tmp_path, upstream=upstream, official_scorer=scorer)
+    report = run_manifest(manifest, output_dir=tmp_path / "results")
+
+    _assert_extras_separate(report)
+    official = report["official_metrics"]
+    assert official["status"] == "BLOCKED"
+    assert official["blocked"] is True and official["available"] is False
+    assert official["populated"] is False and official["score_claimed"] is False
+    assert official["metrics"] == {}
