@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[3]
 REPORT_SCHEMA_VERSION = 1
 ALGORITHMS = benchmark_adapters.ALGORITHMS
 SUPPORTED_ALGORITHMS = frozenset((*ALGORITHMS, "exhaustive"))
+execute_case = classify_case = benchmark_adapters.execute_case
+validate_provenance = benchmark_adapters.validate_provenance
 REPORT_COLUMNS = (
     "case", "algorithm", "status", "verification_outcome", "verification_coverage",
     "selected_ids", "lower_bound", "upper_bound", "oracle_optimum", "oracle_gap_percent",
@@ -206,6 +208,9 @@ def _provenance(manifest: dict[str, Any], validated: dict[str, Any], *,
         "fixture_catalogue": {
             key: reference.get(key) for key in ("path", "checksum", "license", "revision")
         },
+        "sha256": reference.get("checksum"),
+        "license": reference.get("license") or fx.LICENCE,
+        "source": manifest.get("source") or "generated in-repo; offline synthetic fixtures",
         "fixture_schema": fx.SCHEMA_ID,
         "fixture_license": fx.LICENCE,
         "fixture_revision": fx.PINNED_REVISION,
