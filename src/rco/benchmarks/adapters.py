@@ -9,13 +9,13 @@ import os
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
 from rco.benchmarks import fixtures as fx
-from rco.config import RunConfig
-from rco.models import Candidate, Evaluation, Outcome, PullRequest, Snapshot
+from rco.config import OrderingPolicy, RunConfig
+from rco.models import Candidate, Evaluation, Outcome, PullRequest, Snapshot, Status
 from rco.optimization import (
     BudgetLedger,
     Evaluator,
@@ -138,8 +138,240 @@ ADAPTERS: dict[str, AlgorithmAdapter] = {
 }
 REGISTRY = ADAPTERS
 
+BULKPR_REQUIREMENT_FIELDS: tuple[str, ...] = (
+    "policy", "verification", "verification_policy", "protocol",
+    "ordering", "ordering_mode", "order_mode", "order_requirement",
+    "rolling", "rolling_verification", "incremental", "requirements",
+    "manifest_requirements", "required_order", "order", "merge_order",
+    "candidate_order", "ordered_ids", "sequence",
+)
+_BULKPR_POLICY_ALIASES = {
+    "incremental": "incremental", "prefix": "incremental", "final": "final",
+    "rolling": "rolling", "rolling-incremental": "rolling",
+}
+_BULKPR_CANONICAL_ORDER_MODES = frozenset({"canonical", "fixture", "manifest", "input",
+                                           "upstream"})
+_BULKPR_FIXED_ORDER_MODES = frozenset({"fixed", "exact", "required", "strict", "declared"})
+_BULKPR_ORDER_FIELDS = (
+    "required_order", "order", "merge_order", "candidate_order", "ordered_ids", "sequence",
+)
+
+def _bulkpr_norm(value: Any) -> str:
+    return str(value).strip().lower().replace("_", "-")
+
+def _bulkpr_incompat(requirement: str, declared: Any, reason: str) -> dict[str, Any]:
+    return {"requirement": requirement, "declared": declared, "reason": reason}
+
+def _bulkpr_flag(value: Any) -> bool:
+    if isinstance(value, str):
+        return _bulkpr_norm(value) in {"1", "true", "yes", "on", "required", "rolling"}
+    return bool(value)
+
+def _bulkpr_sources(fixture: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    sources: list[Mapping[str, Any]] = [fixture]
+    for key in ("requirements", "manifest_requirements", "manifest"):
+        if isinstance(fixture.get(key), Mapping):
+            sources.append(fixture[key])
+    for source in list(sources):
+        for key in ("verification", "policy", "requirements"):
+            if isinstance(source.get(key), Mapping):
+                sources.append(source[key])
+    return sources
+
+def _bulkpr_parse_order(value: Any) -> tuple[tuple[str, ...] | None, bool]:
+    if isinstance(value, str) and not value.strip().startswith("["):
+        return tuple(part.strip() for part in value.split(",") if part.strip()), True
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None, False
+    if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+        return tuple(value), True
+    return None, False
+
+def _bulkpr_plan(
+    fixture: Mapping[str, Any], snapshot: Snapshot, ids: tuple[str, ...], ordering: str,
+) -> tuple[dict[str, Any], tuple[str, ...] | None, list[dict[str, Any]]]:
+    policy: str | None = None
+    rolling = False
+    order_mode: str | None = None
+    raw_orders: list[tuple[str, Any]] = []
+    for source in _bulkpr_sources(fixture):
+        for key in ("policy", "verification_policy", "protocol"):
+            value = source.get(key)
+            if isinstance(value, Mapping):
+                value = value.get("policy", value.get("protocol", value.get("mode")))
+            if isinstance(value, str):
+                normalized = _bulkpr_norm(value)
+                found = _BULKPR_POLICY_ALIASES.get(normalized, normalized)
+                if found and policy is None:
+                    policy = found
+        value = source.get("verification")
+        if isinstance(value, str):
+            found = _BULKPR_POLICY_ALIASES.get(_bulkpr_norm(value), "")
+            if found and policy is None:
+                policy = found
+        if any(_bulkpr_flag(source.get(key)) for key in ("rolling", "rolling_verification")):
+            rolling = True
+        if _bulkpr_flag(source.get("incremental")) and policy is None:
+            policy = "incremental"
+        for key in ("ordering", "ordering_mode", "order_mode", "order_requirement"):
+            value = source.get(key)
+            if isinstance(value, str):
+                normalized = _bulkpr_norm(value)
+                alias = _BULKPR_POLICY_ALIASES.get(normalized)
+                if alias:
+                    if policy is None:
+                        policy = alias
+                elif normalized and order_mode is None:
+                    order_mode = normalized
+            elif isinstance(value, (list, tuple)):
+                raw_orders.append((key, value))
+        for key in _BULKPR_ORDER_FIELDS:
+            if source.get(key) is not None:
+                raw_orders.append((key, source[key]))
+
+    honored: list[dict[str, Any]] = []
+    incompatibilities: list[dict[str, Any]] = []
+    if rolling or policy == "rolling":
+        incompatibilities.append(_bulkpr_incompat(
+            "rolling_verification", True,
+            "rolling verification is not supported by the BulkPR adapter; "
+            "the behaviour is recorded as incompatible, not approximated"))
+    if policy is not None and policy != "rolling":
+        if policy in {"incremental", "final"}:
+            honored.append({"requirement": "verification_policy", "declared": policy})
+        else:
+            incompatibilities.append(_bulkpr_incompat(
+                "verification_policy", policy, f"unsupported verification policy {policy!r}"))
+
+    explicit_order: tuple[str, ...] | None = None
+    for source, raw in raw_orders:
+        parsed, valid = _bulkpr_parse_order(raw)
+        if not valid:
+            incompatibilities.append(_bulkpr_incompat(
+                "order", raw, f"invalid required order declared in {source}"))
+            explicit_order = None
+            break
+        if parsed is None:
+            continue
+        if explicit_order is None:
+            explicit_order = parsed
+        elif parsed != explicit_order:
+            incompatibilities.append(_bulkpr_incompat(
+                "order", list(parsed),
+                "conflicting required orders declared in fixture/manifest"))
+            explicit_order = None
+            break
+
+    canonical_ids = snapshot.canonical(ids)
+    if order_mode is not None:
+        if order_mode in _BULKPR_CANONICAL_ORDER_MODES:
+            if explicit_order is not None and explicit_order != canonical_ids:
+                incompatibilities.append(_bulkpr_incompat(
+                    "ordering", order_mode,
+                    "declared fixed order conflicts with canonical ordering"))
+                explicit_order = None
+            else:
+                honored.append({"requirement": "ordering", "declared": order_mode})
+        elif order_mode == "permutation":
+            if ordering != "permutation":
+                incompatibilities.append(_bulkpr_incompat(
+                    "ordering", order_mode,
+                    "permutation ordering is incompatible with the canonical run"))
+            elif explicit_order is not None:
+                incompatibilities.append(_bulkpr_incompat(
+                    "ordering", order_mode,
+                    "permutation ordering conflicts with a fixed required order"))
+                explicit_order = None
+            else:
+                honored.append({"requirement": "ordering", "declared": order_mode})
+        elif order_mode in _BULKPR_FIXED_ORDER_MODES:
+            if explicit_order is None:
+                incompatibilities.append(_bulkpr_incompat(
+                    "ordering", order_mode,
+                    "fixed ordering requirement declares no explicit order"))
+            else:
+                honored.append({"requirement": "ordering", "declared": order_mode})
+        else:
+            incompatibilities.append(_bulkpr_incompat(
+                "ordering", order_mode, f"unsupported ordering requirement {order_mode!r}"))
+
+    if explicit_order is not None:
+        duplicates = sorted({item for item in explicit_order if explicit_order.count(item) > 1})
+        unknown = [item for item in explicit_order if item not in ids]
+        missing = [item for item in canonical_ids if item not in explicit_order]
+        problem = (("required order repeats candidate ids", duplicates) if duplicates else
+                   ("required order contains unknown candidate ids", unknown) if unknown else
+                   ("required order omits candidate ids", missing) if missing else None)
+        if problem is not None:
+            incompatibilities.append(_bulkpr_incompat(
+                "order", list(explicit_order), f"{problem[0]}: {problem[1]!r}"))
+            explicit_order = None
+        else:
+            honored.append({"requirement": "order", "declared": list(explicit_order)})
+
+    requirements = {
+        "policy": policy, "rolling": rolling or policy == "rolling",
+        "ordering": order_mode,
+        "required_order": list(explicit_order) if explicit_order is not None else None,
+        "honored": honored, "incompatibilities": incompatibilities,
+        "compatible": not incompatibilities,
+    }
+    return requirements, explicit_order, incompatibilities
+
+def _bulkpr_declares_requirements(fixture: Mapping[str, Any]) -> bool:
+    return any(key in fixture for key in BULKPR_REQUIREMENT_FIELDS)
+
+def _bulkpr_notes(items: list[dict[str, Any]], kind: str) -> list[str]:
+    if kind == "honoured":
+        return [f"honoured BulkPR requirement {item['requirement']}={item.get('declared')!r}"
+                for item in items]
+    return [f"incompatible BulkPR requirement {item['requirement']}="
+            f"{item.get('declared')!r}: {item['reason']}" for item in items]
+
+def _bulkpr_ordered_fixture(
+    fixture: Mapping[str, Any], explicit_order: tuple[str, ...],
+) -> dict[str, Any]:
+    raw = fixture.get("candidates")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return dict(fixture)
+    rank = {pr_id: index for index, pr_id in enumerate(explicit_order)}
+    candidates = sorted((dict(item) for item in raw),
+                        key=lambda item: rank.get(str(item.get("id")), len(rank)))
+    return {**fixture, "candidates": candidates}
+
+def _bulkpr_canonical_config(config: RunConfig) -> RunConfig:
+    if config.optimization.ordering is OrderingPolicy.CANONICAL:
+        return config
+    updated = config.optimization.model_copy(update={"ordering": OrderingPolicy.CANONICAL})
+    return config.model_copy(update={"optimization": updated})
+
+def _run_bulkpr(context: AdapterContext) -> SearchResult:
+    requirements, explicit_order, incompatibilities = _bulkpr_plan(
+        context.fixture, context.snapshot, context.ids, context.ordering)
+    context.details["bulkpr_requirements"] = requirements
+    if incompatibilities:
+        context.details["bulkpr_incompatibilities"] = incompatibilities
+        context.details["notes"] = _bulkpr_notes(incompatibilities, "incompatible")
+        return SearchResult(
+            status=Status.UNKNOWN, lower_bound=0, upper_bound=len(context.ids),
+            stop_reason="incompatible_requirements",
+            reason="; ".join(context.details["notes"]))
+    if explicit_order is not None and context.snapshot.canonical(context.ids) != explicit_order:
+        rank = {pr_id: index for index, pr_id in enumerate(explicit_order)}
+        ordered_prs = tuple(sorted(context.snapshot.prs,
+                                   key=lambda pr: rank.get(pr.id, len(rank))))
+        context = replace(
+            context, snapshot=replace(context.snapshot, prs=ordered_prs),
+            ids=explicit_order, config=_bulkpr_canonical_config(context.config))
+    if requirements["honored"]:
+        context.details["notes"] = _bulkpr_notes(requirements["honored"], "honoured")
+    return _greedy_prefix(context, context.ids)
+
 OPT_IN_ADAPTERS: dict[str, AlgorithmAdapter] = {
-    "bulkpr": _CallableAdapter("bulkpr", _run_fifo),
+    "bulkpr": _CallableAdapter("bulkpr", _run_bulkpr),
 }
 
 def adapter_names() -> tuple[str, ...]:
@@ -250,6 +482,16 @@ def _adapter_row(
         "solver_enabled": solver_enabled, "solver_available": cp_sat_available(),
         "alias_of": context.details.get("alias_of"),
     }
+    requirements = context.details.get("bulkpr_requirements")
+    if requirements is not None:
+        row["bulkpr_requirements"] = requirements
+        row["requirements_compatible"] = not bool(requirements.get("incompatibilities"))
+    incompatibilities = context.details.get("bulkpr_incompatibilities")
+    if incompatibilities:
+        row["incompatibilities"] = list(incompatibilities)
+        row["requirements_compatible"] = False
+        row["verification_outcome"] = "UNSUPPORTED"
+        row["incompatible"] = True
     if context.details.get("notes"):
         row["notes"] = list(context.details["notes"])
     return row
@@ -296,11 +538,41 @@ def run_algorithm(
         "verification": {"backend": "local", "test": ["pytest -q"]},
         "optimization": optimization,
     })
+    requirement_plan = None
+    if _bulkpr_declares_requirements(fixture):
+        requirement_plan = _bulkpr_plan(fixture, snapshot, snapshot.canonical_ids, ordering)
+    if requirement_plan is not None:
+        requirements, explicit_order, incompatibilities = requirement_plan
+        if incompatibilities:
+            context = AdapterContext(
+                case_id=str(fixture["case"]), fixture=fixture, snapshot=snapshot,
+                ids=snapshot.canonical_ids, config=config, evaluate=evaluate,
+                relations=Relations(), budget=budget, seed=seed, ordering=ordering,
+                cache_mode=cache_mode, details={
+                    "bulkpr_requirements": requirements,
+                    "bulkpr_incompatibilities": incompatibilities,
+                    "notes": _bulkpr_notes(incompatibilities, "incompatible"),
+                })
+            context.cache_hits = hits[0]
+            result = SearchResult(
+                status=Status.UNKNOWN, lower_bound=0, upper_bound=len(context.ids),
+                stop_reason="incompatible_requirements",
+                reason="; ".join(context.details["notes"]))
+            return _adapter_row(adapter, context, result, truth)
+        if explicit_order is not None:
+            fixture = _bulkpr_ordered_fixture(fixture, explicit_order)
+            snapshot = snapshot_from_fixture(fixture)
+            config = _bulkpr_canonical_config(config)
     context = AdapterContext(
         case_id=str(fixture["case"]), fixture=fixture, snapshot=snapshot,
         ids=snapshot.canonical_ids, config=config, evaluate=evaluate, relations=Relations(),
         budget=budget, seed=seed, ordering=ordering, cache_mode=cache_mode,
     )
+    if requirement_plan is not None:
+        requirements = requirement_plan[0]
+        context.details["bulkpr_requirements"] = requirements
+        if requirements["honored"]:
+            context.details["notes"] = _bulkpr_notes(requirements["honored"], "honoured")
     result = adapter.run(context)
     context.cache_hits = hits[0]
     return _adapter_row(adapter, context, result, truth)
@@ -515,7 +787,8 @@ def execute_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
 run_adapter = run_case = run_algorithm
 
 __all__ = [
-    "ADAPTERS", "ALGORITHMS", "CACHE_MODES", "DATASET_ADAPTERS", "NORMALIZED_SCHEMA_ID",
+    "ADAPTERS", "ALGORITHMS", "BULKPR_REQUIREMENT_FIELDS", "CACHE_MODES", "DATASET_ADAPTERS",
+    "NORMALIZED_SCHEMA_ID",
     "OPT_IN_ADAPTERS", "PROVENANCE_FIELDS", "REGISTRY", "SECONDARY_DATASETS", "AdapterContext",
     "AlgorithmAdapter", "adapter_names", "classify_case", "execute_adapter", "execute_case",
     "execute_manifest", "get_adapter", "get_dataset_adapter", "load_json_fixture",
