@@ -11,10 +11,18 @@ from rco.benchmarks import fixtures as fx
 from rco.benchmarks.adapters import (
     ADAPTERS,
     ALGORITHMS,
+    DATASET_ADAPTERS,
+    NORMALIZED_SCHEMA_ID,
     adapter_names,
+    execute_case,
+    execute_manifest,
     get_adapter,
+    get_dataset_adapter,
+    load_json_fixture,
     run_adapter,
     run_algorithm,
+    run_secondary_case,
+    validate_provenance,
 )
 from rco.benchmarks.api import validate_manifest
 from rco.solver import cp_sat_available
@@ -100,3 +108,49 @@ def test_greedy_small_differentiates_when_metadata_differs():
     small = run_algorithm("greedy-small", fixture, budget=2, cache={})
     assert fifo["selected_ids"] == ["a", "b"] and small["selected_ids"] == ["b"]
     assert small["alias_of"] is None and small["evaluations"] <= 2
+
+SECONDARY = fx.secondary_fixtures()
+EXPECTED = {"conflict": "MERGE_CONFLICT", "gate-failure": "TEST_FAILURE",
+            "gate-pass": "PASS", "no-gates": "UNSUPPORTED"}
+
+@pytest.mark.parametrize("dataset", ["mcon4j", "ast-merging"])
+@pytest.mark.parametrize("scenario", sorted(EXPECTED))
+def test_secondary_adapters_classify_by_execution(dataset, scenario):
+    fixture = SECONDARY[f"{dataset}/{scenario}"]
+    row = run_secondary_case(dataset, fixture)
+    assert row["outcome"] == row["classification"] == EXPECTED[scenario]
+    assert row["provenance"] == fixture["provenance"]
+    assert row["derived"] is True and row["case_origin"] == "derived"
+    if scenario == "no-gates":
+        assert row["verification_outcome"] != "PASS" and row["gate_results"] == []
+
+def test_classification_ignores_case_id_and_derived_flag():
+    mislabelled = {**SECONDARY["mcon4j/conflict"], "case": "mcon4j/gate-pass",
+                   "derived": False,
+                   "candidates": [{"id": "a", "files": {"shared.txt": "VALUE = 1\n"}},
+                                  {"id": "b", "files": {"shared.txt": "VALUE = 2\n"}}]}
+    row = execute_case(mislabelled)
+    assert row["outcome"] == "MERGE_CONFLICT"
+    assert row["derived"] is False and row["case_origin"] == "original"
+
+def test_provenance_and_malformed_json_validation(tmp_path):
+    with pytest.raises(ValueError):
+        validate_provenance({"case": "x"})
+    with pytest.raises(ValueError):
+        execute_case({"case": "x", "provenance": {"sha256": "1", "license": "MIT"}})
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_json_fixture(bad)
+
+def test_secondary_registry_dispatch_and_manifest_report():
+    assert set(DATASET_ADAPTERS) == {"mcon4j", "ast-merging"}
+    fixture = SECONDARY["mcon4j/gate-pass"]
+    assert get_dataset_adapter("astmerging")(fixture)["dataset"] == "ast-merging"
+    assert run_adapter("mcon4j", fixture)["adapter"] == "mcon4j"
+    report = execute_manifest({"cases": [fixture], "dataset": "mcon4j",
+                               "provenance": fixture["provenance"]})
+    assert report["results"][0]["outcome"] == "PASS"
+    assert set(report["provenance"]) >= {"sha256", "license", "source"}
+    assert NORMALIZED_SCHEMA_ID == fixture["schema"] == "normalized-test-v1"
+    assert fx.UPSTREAM_DATASETS["mcon4j"]["opt_in"] is True
