@@ -113,6 +113,10 @@ def validate_bulkpr_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def validate_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     _require(isinstance(manifest, dict), "manifest must be an object")
+    if str(manifest.get("adapter", "")).strip().lower() == "oss-replay":
+        from rco.benchmarks.oss_replay import validate_oss_replay_manifest
+
+        return validate_oss_replay_manifest(manifest)
     if str(manifest.get("adapter", "")).strip().lower() == fx.BULKPR_ADAPTER:
         return validate_bulkpr_manifest(manifest)
     version = manifest.get("schema_version")
@@ -597,6 +601,11 @@ def _provenance(manifest: dict[str, Any], validated: dict[str, Any], *,
 
 
 def run_manifest(manifest: dict[str, Any], *, output_dir: Path) -> dict[str, Any]:
+    if (isinstance(manifest, dict)
+            and str(manifest.get("adapter", "")).strip().lower() == "oss-replay"):
+        from rco.benchmarks.oss_replay import run_oss_replay
+
+        return run_oss_replay(manifest, output_dir=Path(output_dir))
     if (isinstance(manifest, dict)
             and str(manifest.get("adapter", "")).strip().lower() == fx.BULKPR_ADAPTER):
         return _run_bulkpr_manifest(manifest, output_dir=Path(output_dir))
