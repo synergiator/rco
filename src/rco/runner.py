@@ -900,6 +900,7 @@ def build_report(
             "proofs": result.proofs,
             # Heuristic interaction graph summary: ranking/diagnostic evidence only.
             "interaction_graph": result.interaction_graph,
+            "adaptive": result.adaptive,
             "budget_exhausted": result.exhausted,
             "deadline_reached": bool(getattr(result, "deadline_reached", False)),
             "stop_reason": getattr(result, "stop_reason", ""),

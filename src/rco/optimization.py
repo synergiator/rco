@@ -763,6 +763,7 @@ class SearchResult:
     witnesses: list[Evaluation] = field(default_factory=list)
     #: Heuristic interaction-graph summary (RCO-19). Never proof evidence.
     interaction_graph: dict[str, Any] = field(default_factory=dict)
+    adaptive: dict[str, Any] = field(default_factory=dict)
     #: Attempted and theoretical order-space scope for the explored subset.
     order_space: OrderSpaceScope = field(default_factory=OrderSpaceScope)
     _claim_scope: str = ""
@@ -1968,6 +1969,9 @@ def adaptive_search(
 
     graph = build_interaction_graph(snapshot, include_git_hints=True)
     result.interaction_graph = graph.summary()
+    from rco.search.adaptive import Ranking, explore
+
+    ranking = Ranking(snapshot, config) if config.optimization.adaptive.rounds else None
     missing = unresolved_must_include(relations, canonical)
     if missing:
         result.status = Status.INFEASIBLE
@@ -2090,6 +2094,8 @@ def adaptive_search(
             # Every passing observation is a candidate for final verification, not only the
             # incumbent: if the incumbent is contradicted a smaller verified witness may hold.
             result.note_witness(evaluation)
+        if ranking is not None:
+            ranking.observe(evaluation)
         evaluated_sets.add(frozenset(order))
         observations.append(
             FailureObservation(
@@ -2144,7 +2150,7 @@ def adaptive_search(
             )
             result.stop_reason = "finished"
             return result
-        if probe is not None and probe.conclusive_failure and len(whole) > 1:
+        if ranking is None and probe is not None and probe.conclusive_failure and len(whole) > 1:
             result.notes.append(
                 "whole-set probe failed conclusively in every order generated for the declared "
                 "search domain; feasibility is not monotone, so no subset is excluded by this "
@@ -2166,6 +2172,18 @@ def adaptive_search(
                     "excludes": "exactly this assignment",
                 }
             )
+
+    # Opt-in: use the early delta-debugging slot for bounded destroy/repair proposals.
+    # The common evaluator rebuilds the posterior from each journaled outcome on resume.
+    if ranking is not None:
+        explore(
+            snapshot=snapshot, config=config, relations=relations, ids=canonical, graph=graph,
+            evaluate=evaluate, ledger=ledger, result=result, ranking=ranking, checkpoint=checkpoint,
+        )
+        if result.incumbent and result.lower_bound == result.upper_bound:
+            result.mark_optimal("verified incumbent meets the certified bound", config=config)
+            result.stop_reason = "finished"
+            return result
 
     # 2. Greedy incumbents over deterministic alternative orderings. The interaction graph is
     # heuristic: it ranks orders and publishes diagnostics, and never prunes or proves anything.

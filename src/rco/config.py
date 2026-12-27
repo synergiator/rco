@@ -302,6 +302,16 @@ class SolverConfig(BaseModel):
     max_no_goods: int = Field(default=2000, ge=0)
 
 
+class AdaptiveConfig(BaseModel):
+    """Extra, budget-sharing destroy/repair rounds. Disabled by default."""
+
+    model_config = ConfigDict(extra="forbid")
+    rounds: int = Field(default=0, ge=0, le=10000)
+    width: int = Field(default=24, ge=1, le=256)
+    bayesian: bool = True
+    exploration: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+
+
 class OptimizationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -321,6 +331,7 @@ class OptimizationConfig(BaseModel):
     mode: SearchMode = SearchMode.BUDGETED
     prefix_pruning: bool = False
     object_integration: bool = False
+    adaptive: AdaptiveConfig = Field(default_factory=AdaptiveConfig)
     ordering: OrderingPolicy = OrderingPolicy.CANONICAL
     #: Versioned guided-order policy consumed only when ``ordering: guided`` is selected.
     guided_order: GuidedOrderPolicy = Field(default_factory=GuidedOrderPolicy)

@@ -421,3 +421,25 @@ heads, conflicting edits, unsupported Git, and a deliberately mismatched history
 three-PR shell-gate profiling case, 98 Git calls (two previews completed, two fell back)
 took 0.747 s end to end versus 112 calls in 0.724 s for the baseline. Single samples do
 not establish a speedup.
+
+### Adaptive neighborhoods and Bayesian ranking
+
+Enable in budgeted mode with `optimization.adaptive: {rounds: 12, width: 24, bayesian: true,
+exploration: 1.0}`. Default rounds are zero. Positive rounds use the early delta-debugging slot,
+after the full-set probe and before existing greedy and solver phases. All stages draw from the
+same logical budget. Each round proposes up to `width` unseen orders via grow, exchange, graph
+cluster and random restart operators. Repair closes groups, transitive dependencies and mandatory
+IDs, then the ordinary relation and ordering rules decide admissibility. Successful gains
+increase an operator's sampling weight. A finite draw cap may end the phase early.
+
+For each query the Beta(1,1) model weights distinct conclusive observations by fourth-power
+Jaccard similarity of membership and relative-position features. The score combines expected
+cardinality gain and posterior standard deviation divided by a static work proxy (changed lines
+and prefix count). It uses neither worker timings nor externally supplied labels. The posterior
+is a heuristic, not a calibrated probability. Setting `bayesian: false` ranks by size. Neither
+operator rewards nor predictions enter the proof model. Resume reconstructs both from committed
+observations. See `search.adaptive` in the JSON report.
+
+`uv run pytest -q tests/test_adaptive_neighborhood.py` passed 27 tests, including 24 seeded
+comparisons to exhaustive optima and a split-versus-continuous real Git run. For that resume
+test the optional solver is disabled so early certification cannot close the checkpoint.
