@@ -178,3 +178,42 @@ MIT. See [LICENSE](LICENSE).
 
 Design decisions and the cost each accepts are recorded in
 [docs/11-decisions.md](docs/11-decisions.md).
+
+## Opt-in performance experiments
+
+Run profiling is under `accounting.profile` in the JSON report. Search and integration
+experiments are disabled by default. Keep your existing repository and verification
+configuration and choose **one** of these optimization sections.
+
+Stream the exact reference domain with ordered prefix cuts on small queues:
+
+```yaml
+optimization:
+  mode: exact
+  prefix_pruning: true
+  workers: 2
+```
+
+Try adaptive search on larger queues, with separate switches for the experimental backends:
+
+```yaml
+optimization:
+  mode: budgeted
+  max_evaluations: 100
+  object_integration: false  # opt in for final policy with repeatable gates
+  adaptive:
+    rounds: 16              # shares the evaluation budget
+    width: 24
+    bayesian: true
+    scorer: python          # rust needs the optional wheel
+    sampler: "off"          # anneal or qaoa for offline experiments
+    overlap_cost: 1.0
+```
+
+`qaoa` simulates small circuits locally. It uses no quantum service. Object previews
+can execute failed gates again to confirm negative evidence. Fresh verification always
+uses ordinary worktrees. Start experiments in a new output directory. New optimization
+settings change the resume digest, including when upgrading from a pre-experiment build.
+
+See [measured comparisons and limitations](docs/10-implementation-status.md#shared-hunk-ranking-and-paired-comparison)
+and the [optional Rust build](native/ranking/README.md).

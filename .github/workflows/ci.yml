@@ -31,3 +31,38 @@ jobs:
         with:
           name: demo-report
           path: demo-report.md
+
+  native-and-comparison:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen --group dev --python 3.12
+      - name: Check and build the optional ranking extension
+        working-directory: native/ranking
+        env:
+          PYO3_BUILD_EXTENSION_MODULE: "1"
+        run: |
+          export PYO3_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python"
+          cargo fmt --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          uvx maturin@1.17.1 build --locked --release -i "$PYO3_PYTHON"
+          uv pip install --python "$PYO3_PYTHON" target/wheels/*.whl
+      - name: Verify native parity and capture fixture comparisons
+        run: |
+          .venv/bin/python -c 'import rco_rank_native'
+          .venv/bin/python -m pytest -q tests/test_native_ranking.py
+          .venv/bin/python examples/ranking_benchmark.py > ranking.jsonl
+          .venv/bin/python -m examples.compare_search > comparisons.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rco-comparisons
+          path: |
+            ranking.jsonl
+            comparisons.json

@@ -520,3 +520,12 @@ The surcharge was developed after inspecting the trace on this fixture. It impro
 here while consuming more wall time than the baseline. The budgeted runs that matched
 the reference optimum did not certify it on their own. Neither sampler improved on
 classical ranking here. These are development results, not an independent evaluation.
+
+### CI review
+
+The ordinary Python matrix remains in place. A separate read-only CI job builds the locked
+Rust extension, checks Rust formatting, tests and Clippy, requires a successful import, then
+runs native parity tests and uploads raw comparison data. Timings are observations, never
+pass/fail thresholds. The original end-to-end demo produced five verified local exports on
+this host. The full Python-only stack through the adaptive branch ran 849 tests successfully
+with four skips on Python 3.12.16 (three live Docker cases and one network case).
