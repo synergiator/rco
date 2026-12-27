@@ -102,3 +102,20 @@ def test_adaptive_git_resume_reconstructs_weights_and_history(repo_factory, tmp_
     assert split["search"]["adaptive"]["improvements"] > 0
     assert split["selected_count"] == 2
     assert split["release_candidate"]["result_sha"] == direct["release_candidate"]["result_sha"]
+
+
+def test_shared_hunks_cost_only_affects_ranking_on_real_git(repo_factory):
+    from rco.git_ops import snapshot_local
+    from rco.interaction import build_interaction_graph
+
+    repo = repo_factory(build_textual_conflict)
+    snap = snapshot_local(repo.path, "main")
+    graph = build_interaction_graph(snap, include_git_hints=True)
+    config = make_config("test -d src", adaptive={"rounds": 2})
+    pool = [("1", "2"), ("1", "3")]
+    ranking = Ranking(snap, config, graph)
+    assert ranking.hunks
+    assert ranking.choose(pool, 0) == pool[1]
+    assert ranking.choose(pool[:1], 0) == pool[0]  # penalty is never an exclusion
+    config.optimization.adaptive.overlap_cost = 0
+    assert not Ranking(snap, config, graph).hunks

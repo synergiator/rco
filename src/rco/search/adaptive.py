@@ -75,12 +75,21 @@ def rust_posterior(masks: list[int], samples: Observations) -> list[tuple[float,
 
 
 class Ranking:
-    def __init__(self, snapshot: Snapshot, config: RunConfig) -> None:
+    def __init__(
+        self, snapshot: Snapshot, config: RunConfig, graph: InteractionGraph | None = None
+    ) -> None:
         self.rank = {pr: i for i, pr in enumerate(snapshot.canonical_ids)}
         self.lines = {pr.id: max(0, pr.changed_lines) for pr in snapshot.prs}
         self.total = max(1, sum(self.lines.values()))
         self.incremental = config.verification.policy is VerificationPolicy.INCREMENTAL
         self.options = config.optimization.adaptive
+        # A local overlap raises the cost of the query, never its proof status. Index
+        # only shared hunks so a common build file alone does not penalize the pool.
+        self.hunks: dict[str, set[str]] = {}
+        if graph and self.options.overlap_cost:
+            for edge in graph.edges:
+                if edge.kind == "shared_hunk":
+                    self.hunks.setdefault(edge.left, set()).add(edge.right)
         self.samples: Observations = []
         self.seen: set[Order] = set()
 
@@ -109,6 +118,13 @@ class Ranking:
             mean, uncertainty = estimates[i]
             # Deterministic work estimate, never elapsed worker time (including on resume).
             cost = 1 + sum(self.lines[p] for p in order) / self.total
+            if self.hunks:
+                selected = set(order)
+                if any(
+                    p in selected and not selected.isdisjoint(peers)
+                    for p, peers in self.hunks.items()
+                ):
+                    cost *= 1 + self.options.overlap_cost
             if self.incremental:
                 cost *= math.sqrt(len(order))
             gain = max(0, len(order) - lower)

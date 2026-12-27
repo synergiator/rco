@@ -312,6 +312,7 @@ class AdaptiveConfig(BaseModel):
     scorer: Literal["python", "rust"] = "python"
     sampler: Literal["off", "anneal", "qaoa"] = "off"
     exploration: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+    overlap_cost: float = Field(default=1.0, ge=0, allow_inf_nan=False)
 
 
 class OptimizationConfig(BaseModel):

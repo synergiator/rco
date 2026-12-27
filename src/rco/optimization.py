@@ -1971,7 +1971,7 @@ def adaptive_search(
     result.interaction_graph = graph.summary()
     from rco.search.adaptive import Ranking, explore
 
-    ranking = Ranking(snapshot, config) if config.optimization.adaptive.rounds else None
+    ranking = Ranking(snapshot, config, graph) if config.optimization.adaptive.rounds else None
     missing = unresolved_must_include(relations, canonical)
     if missing:
         result.status = Status.INFEASIBLE

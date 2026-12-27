@@ -487,3 +487,36 @@ cannot certify feasibility or exclude another order. `uv run pytest -q tests/tes
 passed 6 tests locally, covering all 128 assignments of a seven-variable policy, conditional
 offsets, circuit probabilities, both seeded samplers and real Git verification against
 the exhaustive reference.
+
+### Shared-hunk ranking and paired comparison
+
+`optimization.adaptive.overlap_cost` is a nonnegative surcharge on the work proxy for
+Bayesian-ranked candidates that include at least one pair with shared diff hunks. Its default
+of 1 doubles the proxy once. Zero disables it. The shared-hunk signal never forbids a
+candidate. The option only affects enabled adaptive rounds.
+
+Run `uv run python -m examples.compare_search` from the repository root. Each row uses a
+new temporary Git repo, one worker, the canonical order policy and a fresh output directory.
+Four-PR clean runs check a file and four-PR broken runs reject alpha at every prefix.
+The six-PR test uses the demo files with a short explicit page-budget and import gate,
+not the full pytest suite. Local CPython 3.12.16 and Git 2.56.1, one observation per row
+while other tests ran:
+
+| Fixture and strategy | Verified size | Upper bound | Logical / physical | Git calls | Seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clean reference | 4 | 4 | 1 / 1 | 86 | 0.562 |
+| Clean object preview | 4 | 4 | 1 / 1 | 65 | 0.429 |
+| Broken reference | 3 | 3 | 5 / 5 | 196 | 1.407 |
+| Broken prefix cuts | 3 | 3 | 2 / 2 | 127 | 1.036 |
+| Six PRs, exhaustive | 4 | 4 | 22 / 22 | 534 | 3.405 |
+| Six PRs, existing budgeted | 3 | 5 | 12 / 9 | 240 | 2.238 |
+| Six PRs, adaptive size ranking | 3 | 4 | 12 / 12 | 350 | 2.276 |
+| Six PRs, Bayesian without surcharge | 3 | 4 | 12 / 12 | 330 | 2.092 |
+| Six PRs, Bayesian with surcharge | 4 | 5 | 12 / 11 | 330 | 2.726 |
+| Six PRs, with annealing proposals | 4 | 5 | 12 / 12 | 367 | 2.791 |
+| Six PRs, with simulated QAOA proposals | 4 | 5 | 12 / 12 | 356 | 2.957 |
+
+The surcharge was developed after inspecting the trace on this fixture. It improved yield
+here while consuming more wall time than the baseline. The budgeted runs that matched
+the reference optimum did not certify it on their own. Neither sampler improved on
+classical ranking here. These are development results, not an independent evaluation.
