@@ -475,7 +475,15 @@ def evaluate_candidate(
 
     last = outcomes[-1]
     attempt_outcomes = tuple(str(item.outcome) for item in outcomes)
-    if len(set(attempt_outcomes)) > 1:
+    # Same failure label can mask different failing steps. Such a prefix is not stable.
+    unstable_prefix = config.optimization.prefix_pruning and last.conclusive_failure and any(
+        (item.failed_prefix, item.failed_prefix_step, item.result_sha, item.tree_sha,
+         len(item.merge_states)) != (
+            last.failed_prefix, last.failed_prefix_step, last.result_sha, last.tree_sha,
+            len(last.merge_states),
+        ) for item in outcomes
+    )
+    if unstable_prefix or len(set(attempt_outcomes)) > 1:
         return Evaluation(
             candidate=last.candidate,
             outcome=Outcome.FLAKY,
@@ -878,6 +886,9 @@ def build_report(
             "replayed": result.replayed,
             "test_executions": evaluator_stats.test_executions,
             "git_merges": evaluator_stats.git_merges,
+            "orders_pruned": sum(
+                p["pruned"] for p in result.proofs if p.get("kind") == "ordered_prefix"
+            ),
             "prefix_reuses": getattr(evaluator_stats, "prefix_reuses", 0),
             "prefix_steps_reused": getattr(evaluator_stats, "prefix_steps_reused", 0),
             "elapsed_seconds": round(elapsed_seconds, 3),

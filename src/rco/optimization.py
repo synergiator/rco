@@ -2360,7 +2360,10 @@ def search(
         config.optimization.relations, snapshot.canonical_ids
     )
     if config.optimization.mode is SearchMode.EXACT:
-        return exhaustive_search(
+        from rco.search.prefix import prefix_search
+
+        exact = prefix_search if config.optimization.prefix_pruning else exhaustive_search
+        return exact(
             ids,
             snapshot=snapshot,
             config=config,

@@ -319,6 +319,7 @@ class OptimizationConfig(BaseModel):
             _raise_guided_version(exc, _optimization_version_error(obj))
 
     mode: SearchMode = SearchMode.BUDGETED
+    prefix_pruning: bool = False
     ordering: OrderingPolicy = OrderingPolicy.CANONICAL
     #: Versioned guided-order policy consumed only when ``ordering: guided`` is selected.
     guided_order: GuidedOrderPolicy = Field(default_factory=GuidedOrderPolicy)

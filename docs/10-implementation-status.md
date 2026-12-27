@@ -385,3 +385,20 @@ A single cold exact run on `build_textual_conflict` with one worker and the decl
 (0.311 s inclusive), and 0.092 s process CPU. This is a tiny plumbing fixture, not a forecast
 for CI workloads. Reproduce the parallel accounting check with
 `uv run pytest -q tests/test_profiling.py`.
+
+### Ordered prefix sweep
+
+`optimization: {mode: exact, prefix_pruning: true}` opts into a streaming descending-size
+sweep. It calls the same bounded order generator as the independent exhaustive reference.
+An in-memory trie cuts identical ordered starts after a confirmed Git conflict, or strict
+extensions of the same failed intermediate gate under incremental verification. It requires
+positive evidence in this run and a pinned backend. Cached, inconclusive, final-only gate and
+inconsistent retry evidence cannot create a cut. No unordered superset is excluded. The bounded
+batch can finish before learning a cut. The search stops after the first passing batch and may
+therefore have fewer fallback witnesses. Generation remains exponential/factorial in the worst
+case. The trie saves executions, not generation of the seeded permutation stream.
+
+Inspect `search.proofs` for the order, failing prefix, scope, attempt count and skipped orders,
+and `accounting.orders_pruned` for their total. Skipped orders do not spend evaluation slots.
+`uv run pytest -q tests/test_prefix_search.py` passed 9 tests locally. Both two-attempt real Git
+cases used fewer physical evaluations with the same selection and bound as the reference.
