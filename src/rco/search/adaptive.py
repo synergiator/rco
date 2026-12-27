@@ -174,12 +174,21 @@ def explore(
     source: ProposalSource | None = None,
 ) -> None:
     options = config.optimization.adaptive
+    if source is None and options.sampler != "off":
+        from rco.search.qubo import QuboSource, anneal, build_qubo, qaoa
+
+        source = QuboSource(
+            build_qubo(tuple(ids), relations),
+            qaoa if options.sampler == "qaoa" else anneal,
+            options.width,
+        )
     rng = random.Random(config.optimization.seed)
     universe = tuple(pr for pr in ids if pr not in relations.must_exclude)
     allowed = set(universe)
     operators = ("grow", "exchange", "cluster", "restart")
     weights = dict.fromkeys(operators, 1.0)
     stats = result.adaptive
+    stats["sampler"] = options.sampler
     stats.update(
         trials=0,
         improvements=0,

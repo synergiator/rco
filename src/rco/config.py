@@ -310,6 +310,7 @@ class AdaptiveConfig(BaseModel):
     width: int = Field(default=24, ge=1, le=256)
     bayesian: bool = True
     scorer: Literal["python", "rust"] = "python"
+    sampler: Literal["off", "anneal", "qaoa"] = "off"
     exploration: float = Field(default=1.0, ge=0, allow_inf_nan=False)
 
 

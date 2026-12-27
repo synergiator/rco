@@ -465,3 +465,25 @@ with other test activity on the same host:
 These are synthetic kernel measurements. They do not predict end-to-end speedup. The
 three-PR Git example used only 0.067 ms of Python posterior calculation in five rounds.
 The parity suite checks exact float equality on the host as well as a real Git release.
+
+### Experimental local QUBO samplers
+
+Set `optimization.adaptive: {rounds: 8, sampler: qaoa}` for a CPU state-vector experiment
+or select `anneal` for classical simulated annealing. The default is `"off"`. No account,
+QPU or external service is involved. Both are candidate generators only.
+
+`rco.search.qubo.build_qubo` minimizes negative cardinality plus a penalty of n+1 per
+violated binary condition for declared must-include, must-exclude, incompatible, dependency
+and equal-group constraints. The returned upper-triangular coefficients use integer indices
+and include diagonal linear terms and a separate offset. A sampler callable receives a
+conditional QUBO, seeded RNG and requested read count. It yields integer masks, least
+significant bit first. For more than ten PRs each round selects ten free bits and freezes
+the others to the incumbent. This restricts only that round's suggestions. The p=1
+simulator chooses angles by mean energy over a fixed grid and samples the resulting
+distribution. It explicitly enumerates up to 1024 amplitudes. There is no speedup claim.
+
+The regular optimizer rechecks admissibility, ordering and actual gates. Sampled energies
+cannot certify feasibility or exclude another order. `uv run pytest -q tests/test_qubo.py`
+passed 6 tests locally, covering all 128 assignments of a seven-variable policy, conditional
+offsets, circuit probabilities, both seeded samplers and real Git verification against
+the exhaustive reference.
