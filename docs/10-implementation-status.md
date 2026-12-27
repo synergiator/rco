@@ -402,3 +402,22 @@ Inspect `search.proofs` for the order, failing prefix, scope, attempt count and 
 and `accounting.orders_pruned` for their total. Skipped orders do not spend evaluation slots.
 `uv run pytest -q tests/test_prefix_search.py` passed 9 tests locally. Both two-attempt real Git
 cases used fewer physical evaluations with the same selection and bound as the reference.
+
+### Speculative Git object integration
+
+`optimization.object_integration: true` previews final-policy search candidates with
+`merge-tree --write-tree` and `commit-tree` (normal no-ff message, identity and parents).
+Already integrated heads are no-ops. It materializes the final checkout for gates and keeps
+a separate evidence identity. Unsupported plumbing and conflict predictions fall back to
+canonical worktree integration. Interruptions are inconclusive. A conclusive gate failure
+on a preview requires an additional cold merge and gate check, with disagreement unresolved.
+Use deterministic gates without external side effects. Prefix reuse is bypassed for these
+previews. Incremental runs, base checks and final exports still use ordinary worktrees.
+Export requires matching commit and tree. The preview creates ordinary unreferenced Git
+objects that Git can collect. It may lose on conflict-heavy or gate-heavy workloads.
+
+`uv run pytest -q tests/test_object_integration.py` passed 6 tests locally, including repeat
+heads, conflicting edits, unsupported Git, and a deliberately mismatched history. On the
+three-PR shell-gate profiling case, 98 Git calls (two previews completed, two fell back)
+took 0.747 s end to end versus 112 calls in 0.724 s for the baseline. Single samples do
+not establish a speedup.

@@ -52,6 +52,10 @@ class EvaluatorStats:
     cache_hits: int = 0
     test_executions: int = 0
     git_merges: int = 0
+    object_candidates: int = 0
+    object_steps: int = 0
+    object_fallbacks: int = 0
+    object_rechecks: int = 0
     prefix_reuses: int = 0
     prefix_steps_reused: int = 0
     durations_ms: list[int] = field(default_factory=list)
@@ -151,6 +155,13 @@ class EvaluatorStats:
         with self._lock:
             self.git_merges += count
 
+    def record_object_attempt(self, steps: int, recheck: bool = False) -> None:
+        with self._lock:
+            self.object_candidates += int(steps > 0)
+            self.object_steps += steps
+            self.object_fallbacks += int(steps == 0)
+            self.object_rechecks += int(recheck)
+
     def record_prefix_reuse(self, steps: int) -> None:
         if steps <= 0:
             return
@@ -174,6 +185,7 @@ def _evaluate_attempt(
     stats: EvaluatorStats | None,
     prefix_store: Store | None = None,
     reuse_prefixes: bool = True,
+    prepared: git_ops.IntegrationResult | None = None,
 ) -> Evaluation:
     """Integrate and verify one attempt of one requested ordered candidate.
 
@@ -185,7 +197,9 @@ def _evaluate_attempt(
     shortcut.
     """
     try:
-        if prefix_store is not None and reuse_prefixes:
+        if prepared is not None:
+            integration = prepared
+        elif prefix_store is not None and reuse_prefixes:
             integration = git_ops.integrate(
                 repo,
                 worktree,
@@ -412,6 +426,24 @@ def evaluate_candidate(
 
     worker_id = allocator.current_worker_id()
     candidate_discriminator = ",".join(order) or "base"
+    use_objects = (
+        config.optimization.object_integration and bool(order)
+        and prefix_store is not None and reuse_prefixes
+        and config.verification.policy is VerificationPolicy.FINAL
+    )
+
+    def run_attempt(
+        prepared: git_ops.IntegrationResult | None, attempt: int, worktree: Path
+    ) -> Evaluation:
+        start = prepared.head_sha if prepared else snapshot.base_sha
+        git_ops.create_worktree(repo, start, worktree)
+        return _evaluate_attempt(
+            candidate=order, worktree=worktree, attempt=attempt, worker_id=worker_id,
+            order_pairs=order_pairs, config=config, verifier=verifier, allocator=allocator,
+            repo=repo, snapshot=snapshot, stats=stats, prefix_store=prefix_store,
+            reuse_prefixes=reuse_prefixes and not use_objects, prepared=prepared,
+        )
+
     for attempt in range(1, attempts + 1):
         worktree = allocator.allocate(
             "cand",
@@ -422,22 +454,36 @@ def evaluate_candidate(
         try:
             if worktree.exists():
                 git_ops.remove_worktree(repo, worktree)
-            git_ops.create_worktree(repo, snapshot.base_sha, worktree)
-            current = _evaluate_attempt(
-                candidate=order,
-                worktree=worktree,
-                attempt=attempt,
-                worker_id=worker_id,
-                order_pairs=order_pairs,
-                config=config,
-                verifier=verifier,
-                allocator=allocator,
-                repo=repo,
-                snapshot=snapshot,
-                stats=stats,
-                prefix_store=prefix_store,
-                reuse_prefixes=reuse_prefixes,
-            )
+            prepared = None
+            if use_objects:
+                try:
+                    prepared = git_ops.integrate_objects(
+                        repo, worktree, snapshot.base_sha, order_pairs
+                    )
+                except git_ops.GitInterrupted as exc:
+                    outcomes.append(Evaluation(
+                        Candidate(order), Outcome.INFRASTRUCTURE_FAILURE, 0,
+                        attempt=attempt, detail=f"object integration interrupted: {exc}",
+                    ))
+                    continue
+            current = run_attempt(prepared, attempt, worktree)
+            recheck = prepared is not None and current.conclusive_failure
+            if use_objects and stats is not None:
+                stats.record_object_attempt(len(order) if prepared else 0, recheck)
+            if recheck:
+                # Different checkout semantics must never manufacture a proof. Confirm
+                # negative evidence with normal Git and gates from the pinned base.
+                git_ops.remove_worktree(repo, worktree)
+                confirmed = run_attempt(None, attempt, worktree)
+                if (current.outcome, current.result_sha, current.tree_sha) != (
+                    confirmed.outcome, confirmed.result_sha, confirmed.tree_sha
+                ):
+                    current = replace(
+                        confirmed, outcome=Outcome.UNRESOLVED,
+                        detail="object preview and worktree recheck disagree",
+                    )
+                else:
+                    current = confirmed
         except BaseException:
             git_ops.remove_worktree(repo, worktree)
             raise
@@ -886,6 +932,10 @@ def build_report(
             "replayed": result.replayed,
             "test_executions": evaluator_stats.test_executions,
             "git_merges": evaluator_stats.git_merges,
+            "object_candidates": getattr(evaluator_stats, "object_candidates", 0),
+            "object_steps": getattr(evaluator_stats, "object_steps", 0),
+            "object_fallbacks": getattr(evaluator_stats, "object_fallbacks", 0),
+            "object_rechecks": getattr(evaluator_stats, "object_rechecks", 0),
             "orders_pruned": sum(
                 p["pruned"] for p in result.proofs if p.get("kind") == "ordered_prefix"
             ),
@@ -1568,6 +1618,14 @@ def _run_optimize_impl(
                 expected_tree=expected.tree_sha,
                 stats=inner.stats,
             )
+            if (
+                config.optimization.object_integration
+                and attempt.passed and expected.result_sha != attempt.result_sha
+            ):
+                attempt = replace(
+                    attempt, outcome=Outcome.UNRESOLVED,
+                    detail="worktree commit does not match the search history",
+                )
             final_attempts.append(
                 {
                     "order": list(order),

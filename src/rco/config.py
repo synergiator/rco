@@ -320,6 +320,7 @@ class OptimizationConfig(BaseModel):
 
     mode: SearchMode = SearchMode.BUDGETED
     prefix_pruning: bool = False
+    object_integration: bool = False
     ordering: OrderingPolicy = OrderingPolicy.CANONICAL
     #: Versioned guided-order policy consumed only when ``ordering: guided`` is selected.
     guided_order: GuidedOrderPolicy = Field(default_factory=GuidedOrderPolicy)
@@ -509,6 +510,7 @@ class RunConfig(BaseModel):
         image_pinned = self.backend_pinned_image()
         return {
             "schema_version": EVIDENCE_SCHEMA_VERSION,
+            **({"integration": "objects-v1"} if self.optimization.object_integration else {}),
             "backend": str(verification.backend),
             "image": verification.image,
             "image_digest": verification.image_digest,

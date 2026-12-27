@@ -1214,3 +1214,48 @@ def export_bundle(repo: Path, destination: Path, ref: str) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     run_git(["bundle", "create", str(destination), ref], repo)
     return destination
+
+
+@timed("object_integration")
+def integrate_objects(
+    repo: Path,
+    worktree: Path,
+    base_sha: str,
+    order: tuple[tuple[str, str], ...],
+) -> IntegrationResult | None:
+    """Speculatively build a clean --no-ff history without checking out intermediates.
+
+    Return None on a conflict, unsupported Git, unexpected output or other uncertainty.
+    Only the worktree engine can certify a negative outcome. Do not write prefix refs.
+    """
+    oid = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+    if not order or not oid.fullmatch(base_sha):
+        return None
+    current = base_sha
+    states = []
+    try:
+        for index, (pr, head) in enumerate(order, 1):
+            if not oid.fullmatch(head):
+                return None
+            ancestor = run_git(["merge-base", "--is-ancestor", head, current], repo, check=False)
+            if ancestor.returncode == 0:
+                # git merge --no-ff still leaves HEAD alone for an already included head.
+                tree = run_git(["rev-parse", f"{current}^{{tree}}"], repo).stdout.strip()
+            elif ancestor.returncode == 1:
+                tree = run_git(["merge-tree", "--write-tree", current, head], repo).stdout.strip()
+                if not oid.fullmatch(tree):
+                    return None
+                message = f"rco: integrate {pr} ({head[:12]})"
+                current = run_git(
+                    ["commit-tree", tree, "-p", current, "-p", head, "-m", message], repo
+                ).stdout.strip()
+            else:
+                return None
+            if not oid.fullmatch(current) or not oid.fullmatch(tree):
+                return None
+            states.append(IntegrationState(index, pr, head, True, current, tree))
+    except GitInterrupted:
+        raise
+    except (GitError, UnicodeError):
+        return None
+    return IntegrationResult(tuple(states), worktree, current, states[-1].tree)

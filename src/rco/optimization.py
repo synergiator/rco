@@ -2042,8 +2042,11 @@ def adaptive_search(
             progress.replay_cursor = replay_index
             progress.mark_frontier(pending=False)
             persist()
+        evidence = progress.journal[replay_index - 1].get("evidence_ref", {}) if progress else {}
         return Evaluation(
             candidate=Candidate(tuple(order)),
+            result_sha=evidence.get("result_sha"),
+            tree_sha=evidence.get("tree_sha"),
             outcome=Outcome(recorded_outcome),
             duration_ms=0,
             from_cache=recorded_cache,
