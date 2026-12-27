@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from rco.models import Exclusion, PrefixState, PullRequest, Snapshot, digest
+from rco.profiling import timed
 
 FIXED_IDENT = {
     "GIT_AUTHOR_NAME": "RCO",
@@ -131,6 +132,7 @@ def _git_env() -> dict[str, str]:
     return env
 
 
+@timed("git")
 def run_git(
     args: list[str],
     cwd: str | Path,

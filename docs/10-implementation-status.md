@@ -369,3 +369,19 @@ contains a freshly verified candidate.
 - **M4 (in progress)** — Paginated GitHub ingestion with fork refs: **done**
   ([`14-github-provider.md`](14-github-provider.md)). Still open: configuration discovery,
   explicit offline snapshot export/import as a command, and a bounded public-OSS demonstration.
+
+## Optimization experiments — run profiling
+
+Every optimize/resume invocation records `accounting.profile` through report construction.
+`process_cpu_seconds` counts host process CPU including native libraries, excluding subprocesses.
+`inclusive` holds monotonic wall seconds and calls per event, including Git, verification gates,
+solver model/solve, evaluation cache, checkpoints, snapshot, base, search and fresh checks.
+Nested and concurrent calls overlap. Do not sum them or subtract them to estimate Python time.
+Measurements are diagnostic only. They never influence selection, evidence identity or proofs.
+
+A single cold exact run on `build_textual_conflict` with one worker and the declared shell gate
+`test -f src/pkg/shared.py` selected 1 and 3. On Linux, Python 3.12.16 and Git 2.56.1, the
+0.724 s run recorded 112 Git calls (0.393 s inclusive), four gate calls including base
+(0.311 s inclusive), and 0.092 s process CPU. This is a tiny plumbing fixture, not a forecast
+for CI workloads. Reproduce the parallel accounting check with
+`uv run pytest -q tests/test_profiling.py`.

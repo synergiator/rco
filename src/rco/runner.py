@@ -12,11 +12,12 @@ from asyncio import CancelledError
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from rco import git_ops
+from rco import git_ops, profiling
 from rco.admission import Budgets, WorkerRequest, admit
 from rco.config import RunConfig, VerificationPolicy, WorkerBudgetConfig
 from rco.errors import CheckpointError, RunError
@@ -31,6 +32,7 @@ from rco.models import (
     utc_now,
 )
 from rco.optimization import Relations, SearchProgress, SearchResult, search
+from rco.profiling import timed
 from rco.store import Store, cache_key, prefix_evidence_key, run_key
 from rco.verification import BackendUnavailable, Verifier, untrusted_local_refusal
 
@@ -697,7 +699,9 @@ class BatchEvaluator:
                             (item, f"worker-{next(self._worker_ids)}") for item in unique
                         ]
                         futures = {
-                            item: pool.submit(self._run_admitted, worker_id, item)
+                            item: pool.submit(
+                                copy_context().run, self._run_admitted, worker_id, item
+                            )
                             for item, worker_id in submissions
                         }
                         evaluated = {
@@ -715,6 +719,7 @@ class BatchEvaluator:
         return [evaluated[item] for item in candidates]
 
 
+@timed("base")
 def verify_base(
     *, repo: Path, snapshot: Snapshot, config: RunConfig, verifier: Verifier, work_root: Path
 ) -> Evaluation:
@@ -861,6 +866,7 @@ def build_report(
             },
         },
         "accounting": {
+            "profile": profiling.report(),
             # Logical reservations: every attempted ordered candidate, including cache hits
             # and checkpoint replays. This is the budgeted quantity.
             "candidate_evaluations": result.evaluations,
@@ -1253,6 +1259,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------------------
 
 
+@timed("snapshot")
 def _snapshot_through_provider(
     repo_path: str,
     base_ref: str | None,
@@ -1305,7 +1312,7 @@ def _snapshot_objects_available(snapshot: Snapshot) -> bool:
 
 
 def run_optimize(*, output_dir: Path, **kwargs: Any) -> tuple[dict[str, Any], SearchResult]:
-    with _output_lock(Path(output_dir)):
+    with _output_lock(Path(output_dir)), profiling.collect():
         return _run_optimize_impl(output_dir=Path(output_dir), **kwargs)
 
 
@@ -1714,6 +1721,7 @@ def _run_optimize_impl(
     return report, result
 
 
+@timed("fresh")
 def _fresh_verification(
     *,
     repo: Path,

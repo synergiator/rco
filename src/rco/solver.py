@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
+from rco.profiling import timed
+
 
 class RelationSource(Protocol):
     """The declared-relation fields the model consumes (structurally: ``Relations``)."""
@@ -306,6 +308,7 @@ def _structural_constraints(
     return constraints, tuple(absent_groups)
 
 
+@timed("solver")
 def certified_upper_bound(
     candidates: Sequence[str],
     relations: RelationSource,

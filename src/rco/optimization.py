@@ -27,6 +27,7 @@ from rco.models import (
     Snapshot,
     Status,
 )
+from rco.profiling import timed
 from rco.solver import (
     FailureObservation,
     certified_upper_bound,
@@ -2343,6 +2344,7 @@ def adaptive_search(
 # --------------------------------------------------------------------------------------
 
 
+@timed("search")
 def search(
     ids: Sequence[str],
     *,

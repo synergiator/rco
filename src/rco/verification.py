@@ -31,6 +31,7 @@ from rco.config import (
     VerificationConfig,
 )
 from rco.models import Outcome, StepResult
+from rco.profiling import timed
 
 LOG_TAIL_CHARS = 4000
 #: Hard cap on bytes kept from each captured stream; older bytes are dropped while draining.
@@ -607,6 +608,7 @@ class Verifier:
 
     # -- public API -------------------------------------------------------------------
 
+    @timed("gates")
     def verify(self, worktree: Path) -> GateResult:
         """Run setup, then build, then test. Stop at the first failing gate.
 

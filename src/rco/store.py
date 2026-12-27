@@ -19,6 +19,7 @@ from typing import Any
 
 from rco.git_ops import GitError, commit_exists, export_prefix_ref, run_git, tree_exists
 from rco.models import Evaluation, PrefixEvidence, PrefixState, Snapshot, digest
+from rco.profiling import timed
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -257,6 +258,7 @@ class Store:
 
     # -- evaluations ------------------------------------------------------------------
 
+    @timed("cache_lookup")
     def get_evaluation(self, cache: str) -> Evaluation | None:
         from rco.config import EVIDENCE_SCHEMA_VERSION
 
@@ -274,6 +276,7 @@ class Store:
         payload = json.loads(row["payload"])
         return evaluation_from_dict(payload)
 
+    @timed("cache_write")
     def put_evaluation(
         self, cache: str, snapshot_digest: str, evaluation: Evaluation
     ) -> bool:
@@ -396,6 +399,7 @@ class Store:
 
     # -- search progress --------------------------------------------------------------
 
+    @timed("checkpoint")
     def save_checkpoint(
         self, run_id: str, snapshot_digest: str, config_digest: str, phase: str, payload: dict
     ) -> None:
