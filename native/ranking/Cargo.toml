@@ -1,0 +1,13 @@
+[package]
+name = "rco-rank-native"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+[lib]
+name = "rco_rank_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["abi3-py312"] }

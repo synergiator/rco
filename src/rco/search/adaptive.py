@@ -9,6 +9,7 @@ from itertools import islice
 from typing import Protocol
 
 from rco.config import RunConfig, VerificationPolicy
+from rco.errors import RunError
 from rco.interaction import InteractionGraph
 from rco.models import Evaluation, Snapshot
 from rco.optimization import (
@@ -53,6 +54,26 @@ def posterior(masks: list[int], samples: Observations) -> list[tuple[float, floa
     return estimates
 
 
+@timed("posterior")
+def rust_posterior(masks: list[int], samples: Observations) -> list[tuple[float, float]]:
+    """One packed little-endian batch per call, including arbitrary-width Python integers."""
+    try:
+        from rco_rank_native import posterior as native
+    except ImportError as exc:
+        raise RunError(
+            "Rust scoring requested but rco-rank-native is missing. "
+            "Build native/ranking or select adaptive.scorer: python"
+        ) from exc
+    bits = max(max(masks, default=0), max((m for m, _ in samples), default=0)).bit_length()
+    width = max(1, (bits + 63) // 64) * 8
+    return native(
+        b"".join(m.to_bytes(width, "little") for m in masks),
+        b"".join(m.to_bytes(width, "little") for m, _ in samples),
+        bytes(label for _, label in samples),
+        width,
+    )
+
+
 class Ranking:
     def __init__(self, snapshot: Snapshot, config: RunConfig) -> None:
         self.rank = {pr: i for i, pr in enumerate(snapshot.canonical_ids)}
@@ -80,7 +101,8 @@ class Ranking:
     def choose(self, pool: list[Order], lower: int) -> Order:
         if not self.options.bayesian:
             return max(pool, key=len)
-        estimates = posterior([self.mask(o) for o in pool], self.samples)
+        scorer = rust_posterior if self.options.scorer == "rust" else posterior
+        estimates = scorer([self.mask(o) for o in pool], self.samples)
 
         def score(i: int) -> float:
             order = pool[i]
@@ -158,7 +180,13 @@ def explore(
     operators = ("grow", "exchange", "cluster", "restart")
     weights = dict.fromkeys(operators, 1.0)
     stats = result.adaptive
-    stats.update(trials=0, improvements=0, operators={}, weights=weights)
+    stats.update(
+        trials=0,
+        improvements=0,
+        operators={},
+        weights=weights,
+        scorer=options.scorer if options.bayesian else "size",
+    )
     pool: dict[Order, str] = {}
 
     def add(raw: Iterable[str], kind: str) -> None:

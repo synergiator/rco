@@ -443,3 +443,25 @@ observations. See `search.adaptive` in the JSON report.
 `uv run pytest -q tests/test_adaptive_neighborhood.py` passed 27 tests, including 24 seeded
 comparisons to exhaustive optima and a split-versus-continuous real Git run. For that resume
 test the optional solver is disabled so early certification cannot close the checkpoint.
+
+### Optional Rust acceleration
+
+The candidate scorer has a separate PyO3 implementation. See
+[native/ranking](../native/ranking/README.md) for a locked release build and benchmark.
+Python remains the default. The native backend only computes posterior means and
+uncertainties, and receives no PR code. The solver, evidence, selection and verification
+paths remain shared.
+
+`examples/ranking_benchmark.py` compares identical seeded random feature masks and includes
+packing and transfer time. Local CPython 3.12.16 and rustc 1.101.0, median of seven repeats,
+with other test activity on the same host:
+
+| PR-sized masks | queries × observations | Python ms | Rust ms | ratio |
+| --- | --- | ---: | ---: | ---: |
+| 20 | 8 × 8 | 0.0286 | 0.0093 | 3.09× |
+| 100 | 24 × 128 | 1.440 | 0.0996 | 14.46× |
+| 500 | 64 × 512 | 16.960 | 3.343 | 5.07× |
+
+These are synthetic kernel measurements. They do not predict end-to-end speedup. The
+three-PR Git example used only 0.067 ms of Python posterior calculation in five rounds.
+The parity suite checks exact float equality on the host as well as a real Git release.
