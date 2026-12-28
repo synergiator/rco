@@ -529,3 +529,22 @@ runs native parity tests and uploads raw comparison data. Timings are observatio
 pass/fail thresholds. The original end-to-end demo produced five verified local exports on
 this host. The full Python-only stack through the adaptive branch ran 849 tests successfully
 with four skips on Python 3.12.16 (three live Docker cases and one network case).
+
+### Monte Carlo tree search experiment
+
+The separate `experiment/mcts` branch adds a bounded ordered-prefix planner and a flat
+control to budgeted search. Both are off by default. The [experiment report](18-mcts-experiment.md)
+covers the design, independent exhaustive comparison, real Git fixtures, zero-witness
+outcomes, follow-up cohorts and commands. The Git workflow also checks the small
+reference and saves comparison data. It sets no timing or win-rate threshold.
+
+At 24 logical requests, MCTS matched the six-PR optimum under both verification
+policies. On a 100-PR Git fixture it selected 72 under incremental verification and
+found no passing candidate under final verification. In the 72-case synthetic
+safeguard comparison, halving after six conclusive misses reduced MCTS cases with no
+candidate from 31 to zero. Flat selection with the same safeguard averaged 13.75 PRs,
+compared with 13.44 for the tree. Keep the planner experimental.
+
+With the native extension installed, local CPython 3.12.16 and 3.13.5 each passed
+929 tests. Three Docker cases and one live GitHub case were skipped on each.
+The original end-to-end demo produced five verified exports.

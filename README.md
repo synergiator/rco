@@ -217,3 +217,29 @@ settings change the resume digest, including when upgrading from a pre-experimen
 
 See [measured comparisons and limitations](docs/10-implementation-status.md#shared-hunk-ranking-and-paired-comparison)
 and the [optional Rust build](native/ranking/README.md).
+
+### Optional Monte Carlo tree search
+
+Keep the existing verification gates. This extra experiment is disabled by default.
+The [experiment report](docs/18-mcts-experiment.md) covers the Git fixtures, larger
+simulated queues, controls and reproducible commands.
+
+```yaml
+optimization:
+  mode: budgeted
+  max_evaluations: 24
+  workers: 1
+  ordering: permutation
+  max_permutations_per_subset: 3
+  seed: 1
+  mcts:
+    rounds: 24
+    width: 32
+    simulations: 64
+    halving_after: 6
+```
+
+Set `simulations` to zero for the flat control, `halving_after` to zero to disable the
+first-candidate safeguard, or `rounds` to zero to disable this stage entirely. The existing
+`adaptive.scorer` also selects the optional Rust posterior for this stage. Only MCTS
+proposals that pass the existing gates can become release candidates.
