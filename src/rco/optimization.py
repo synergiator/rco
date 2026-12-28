@@ -764,6 +764,7 @@ class SearchResult:
     #: Heuristic interaction-graph summary (RCO-19). Never proof evidence.
     interaction_graph: dict[str, Any] = field(default_factory=dict)
     adaptive: dict[str, Any] = field(default_factory=dict)
+    mcts: dict[str, Any] = field(default_factory=dict)
     #: Attempted and theoretical order-space scope for the explored subset.
     order_space: OrderSpaceScope = field(default_factory=OrderSpaceScope)
     _claim_scope: str = ""
@@ -1969,9 +1970,14 @@ def adaptive_search(
 
     graph = build_interaction_graph(snapshot, include_git_hints=True)
     result.interaction_graph = graph.summary()
+    from rco.search import mcts
     from rco.search.adaptive import Ranking, explore
 
-    ranking = Ranking(snapshot, config, graph) if config.optimization.adaptive.rounds else None
+    history = mcts.History() if config.optimization.mcts.rounds else None
+    ranking = (
+        Ranking(snapshot, config, graph)
+        if config.optimization.adaptive.rounds or history is not None else None
+    )
     missing = unresolved_must_include(relations, canonical)
     if missing:
         result.status = Status.INFEASIBLE
@@ -2062,8 +2068,11 @@ def adaptive_search(
         # classify it as a replay rather than a physical execution or a cache hit.
         recorded = replay(order)
         entry: dict[str, Any] | None = None
+        step = None
         if recorded is not None:
             evaluation = recorded
+            if history is not None and progress is not None:
+                step = progress.journal[replay_index - 1].get("mcts_step")
             ledger.mark_replayed()
         else:
             if progress is not None:
@@ -2077,7 +2086,11 @@ def adaptive_search(
                 progress.mark_frontier(pending=True, next_order=list(order))
                 persist()
             evaluation = inner_evaluate(order)
+            if history is not None:
+                step = mcts.blocking_step(evaluation)
             if entry is not None:
+                if step is not None:
+                    entry["mcts_step"] = step
                 entry.update({
                     "status": "committed", "outcome": str(evaluation.outcome),
                     "from_cache": bool(evaluation.from_cache),
@@ -2095,6 +2108,8 @@ def adaptive_search(
             # incumbent: if the incumbent is contradicted a smaller verified witness may hold.
             result.note_witness(evaluation)
         if ranking is not None:
+            if history is not None and order not in ranking.seen:
+                history.observe(evaluation, step)
             ranking.observe(evaluation)
         evaluated_sets.add(frozenset(order))
         observations.append(
@@ -2176,10 +2191,18 @@ def adaptive_search(
     # Opt-in: use the early delta-debugging slot for bounded destroy/repair proposals.
     # The common evaluator rebuilds the posterior from each journaled outcome on resume.
     if ranking is not None:
-        explore(
-            snapshot=snapshot, config=config, relations=relations, ids=canonical, graph=graph,
-            evaluate=evaluate, ledger=ledger, result=result, ranking=ranking, checkpoint=checkpoint,
-        )
+        if history is not None:
+            mcts.explore(
+                snapshot=snapshot, config=config, relations=relations, ids=canonical, graph=graph,
+                evaluate=evaluate, ledger=ledger, result=result, ranking=ranking,
+                history=history, checkpoint=checkpoint,
+            )
+        if config.optimization.adaptive.rounds:
+            explore(
+                snapshot=snapshot, config=config, relations=relations, ids=canonical, graph=graph,
+                evaluate=evaluate, ledger=ledger, result=result, ranking=ranking,
+                checkpoint=checkpoint,
+            )
         if result.incumbent and result.lower_bound == result.upper_bound:
             result.mark_optimal("verified incumbent meets the certified bound", config=config)
             result.stop_reason = "finished"

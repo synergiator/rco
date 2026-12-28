@@ -107,26 +107,35 @@ class Ranking:
             self.samples.append((self.mask(order), item.passed))
         self.seen.add(order)
 
+    def estimates(self, pool: list[Order]) -> list[tuple[float, float]]:
+        if not self.options.bayesian:
+            return [(1.0, 0.0)] * len(pool)
+        scorer = rust_posterior if self.options.scorer == "rust" else posterior
+        return scorer([self.mask(o) for o in pool], self.samples)
+
+    def cost(self, order: Order) -> float:
+        # Deterministic work estimate, never elapsed worker time (including on resume).
+        cost = 1 + sum(self.lines[p] for p in order) / self.total
+        if self.hunks:
+            selected = set(order)
+            if any(
+                p in selected and not selected.isdisjoint(peers)
+                for p, peers in self.hunks.items()
+            ):
+                cost *= 1 + self.options.overlap_cost
+        if self.incremental:
+            cost *= math.sqrt(len(order))
+        return cost
+
     def choose(self, pool: list[Order], lower: int) -> Order:
         if not self.options.bayesian:
             return max(pool, key=len)
-        scorer = rust_posterior if self.options.scorer == "rust" else posterior
-        estimates = scorer([self.mask(o) for o in pool], self.samples)
+        estimates = self.estimates(pool)
 
         def score(i: int) -> float:
             order = pool[i]
             mean, uncertainty = estimates[i]
-            # Deterministic work estimate, never elapsed worker time (including on resume).
-            cost = 1 + sum(self.lines[p] for p in order) / self.total
-            if self.hunks:
-                selected = set(order)
-                if any(
-                    p in selected and not selected.isdisjoint(peers)
-                    for p, peers in self.hunks.items()
-                ):
-                    cost *= 1 + self.options.overlap_cost
-            if self.incremental:
-                cost *= math.sqrt(len(order))
+            cost = self.cost(order)
             gain = max(0, len(order) - lower)
             return (gain * mean + self.options.exploration * uncertainty) / cost
 

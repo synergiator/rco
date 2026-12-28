@@ -901,6 +901,7 @@ def build_report(
             # Heuristic interaction graph summary: ranking/diagnostic evidence only.
             "interaction_graph": result.interaction_graph,
             "adaptive": result.adaptive,
+            **({"mcts": result.mcts} if result.mcts else {}),
             "budget_exhausted": result.exhausted,
             "deadline_reached": bool(getattr(result, "deadline_reached", False)),
             "stop_reason": getattr(result, "stop_reason", ""),
@@ -1220,6 +1221,14 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"Reason: {search_block['reason'] or '—'}",
         "",
     ]
+    if tree := search_block.get("mcts"):
+        lines += [
+            "## Tree search experiment", "",
+            f"- {tree['method']} selected {tree['trials']} orders for evaluation "
+            f"using {tree['simulations']} simulated rollouts.",
+            f"- Prefix history recorded {tree['prefix_hits']} matching steps. "
+            "Simulated rewards are excluded from evidence and bounds.", "",
+        ]
     bound_block = search_block.get("bound") or {}
     if bound_block.get("source"):
         lines += [

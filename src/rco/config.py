@@ -315,6 +315,18 @@ class AdaptiveConfig(BaseModel):
     overlap_cost: float = Field(default=1.0, ge=0, allow_inf_nan=False)
 
 
+class MCTSConfig(BaseModel):
+    """Optional pre-greedy stage. Zero simulations selects the matched flat control."""
+
+    model_config = ConfigDict(extra="forbid")
+    rounds: int = Field(default=0, ge=0, le=10000)
+    width: int = Field(default=32, ge=2, le=256)
+    simulations: int = Field(default=64, ge=0, le=4096)
+    exploration: float = Field(default=0.25, ge=0, le=100, allow_inf_nan=False)
+    widening: float = Field(default=1.5, gt=0, le=256, allow_inf_nan=False)
+    halving_after: int = Field(default=0, ge=0, le=10000)
+
+
 class OptimizationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -335,6 +347,7 @@ class OptimizationConfig(BaseModel):
     prefix_pruning: bool = False
     object_integration: bool = False
     adaptive: AdaptiveConfig = Field(default_factory=AdaptiveConfig)
+    mcts: MCTSConfig = Field(default_factory=MCTSConfig)
     ordering: OrderingPolicy = OrderingPolicy.CANONICAL
     #: Versioned guided-order policy consumed only when ``ordering: guided`` is selected.
     guided_order: GuidedOrderPolicy = Field(default_factory=GuidedOrderPolicy)
@@ -468,10 +481,16 @@ class RunConfig(BaseModel):
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
 
+    def _search_payload(self) -> dict[str, Any]:
+        payload = self.to_dict()
+        if not self.optimization.mcts.rounds:
+            # Preserve disabled configurations and checkpoints across the review stack.
+            payload["optimization"].pop("mcts", None)
+        return payload
+
     def config_digest(self) -> str:
         """Digest over the semantics that change verification or search outcomes."""
-        payload = self.to_dict()
-        return digest(payload)
+        return digest(self._search_payload())
 
     def resume_digest(self) -> str:
         """Digest over everything that decides *which* search this is, not how far it goes.
@@ -481,7 +500,7 @@ class RunConfig(BaseModel):
         a resume exists precisely to change them: "run 12, then continue to 24" must find the
         checkpoint that "run 12" left behind.
         """
-        payload = self.to_dict()
+        payload = self._search_payload()
         optimization = dict(payload.get("optimization") or {})
         optimization.pop("max_evaluations", None)
         optimization.pop("wall_clock_seconds", None)
