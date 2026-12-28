@@ -57,12 +57,21 @@ jobs:
       - name: Verify native parity and capture fixture comparisons
         run: |
           .venv/bin/python -c 'import rco_rank_native'
-          .venv/bin/python -m pytest -q tests/test_native_ranking.py
+          .venv/bin/python -m pytest -q tests/test_native_ranking.py tests/test_mcts.py
           .venv/bin/python examples/ranking_benchmark.py > ranking.jsonl
           .venv/bin/python -m examples.compare_search > comparisons.json
+      - name: Check MCTS against the small Git reference and save paired smoke results
+        run: |
+          .venv/bin/python -m examples.compare_mcts --track git --sizes 6 > mcts-git.jsonl
+          .venv/bin/python -m examples.compare_mcts --track synthetic --sizes 20 50 100 \
+            --methods alns flat mcts flat_halving mcts_halving > mcts-synthetic.jsonl
+          .venv/bin/python -m examples.summarize_mcts mcts-git.jsonl > mcts-git.md
+          .venv/bin/python -m examples.summarize_mcts mcts-synthetic.jsonl > mcts-synthetic.md
       - uses: actions/upload-artifact@v4
         with:
           name: rco-comparisons
           path: |
             ranking.jsonl
             comparisons.json
+            mcts-*.jsonl
+            mcts-*.md
