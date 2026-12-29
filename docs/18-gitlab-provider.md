@@ -134,3 +134,15 @@ queue `[2,1]` has a consumer preceding its required symbol rename. Under the sam
 policy and 12-evaluation budget, FIFO selects `[1]`, exhaustive permutation search finds
 `[1,2]`. This is a fixture-level feasibility demonstration, not production performance evidence.
 The replay reports no invented historical oracle.
+
+## Explicit dependencies and issue links (advisory)
+
+`python -m rco.gitlab_dependencies --repo group/project --config rco.yaml` reads GitLab's
+explicit MR blockers and closing issue links. Same-project, same-target open blockers with
+matching pinned SHAs can be proposed as existing RCO `depends_on` relations. A maintainer
+must review and explicitly merge these policy constraints into trusted configuration; the
+optimizer never consumes them automatically. Hidden, inaccessible, cross-project and changed
+blockers are identified separately rather than silently converted into false constraints.
+Merged blockers are treated as satisfied GitLab governance state, not experimental evidence.
+Issue links and labels provide context only. Weighted objectives, epics, work-item coverage,
+and organization-wide dependency optimization require further domain-model changes.
