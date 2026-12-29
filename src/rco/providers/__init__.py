@@ -54,10 +54,12 @@ def select_provider(config: RunConfig) -> Provider:
     a different source than the one declared.
     """
     from rco.providers.github import GitHubProvider
+    from rco.providers.gitlab import GitLabProvider
     from rco.providers.local import LocalProvider
 
     registry: dict[str, Callable[[], Provider]] = {
         LocalProvider.name: LocalProvider,
+        GitLabProvider.name: lambda: GitLabProvider(settings=config.repository.gitlab),
         GitHubProvider.name: lambda: GitHubProvider(settings=config.repository.github),
     }
     requested = config.repository.provider

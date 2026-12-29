@@ -1,0 +1,17 @@
+version: 1
+repository:
+  provider: gitlab
+  base: main
+  gitlab:
+    instance: https://gitlab.com
+    token_env: GITLAB_TOKEN
+verification:
+  backend: container
+  # Example only: replace with your actual gate image and immutable digest.
+  image: python:3.12-slim
+  test:
+    - python -m unittest discover
+optimization:
+  mode: budgeted
+  max_evaluations: 20
+  workers: 1

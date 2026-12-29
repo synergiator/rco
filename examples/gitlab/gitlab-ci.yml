@@ -1,0 +1,8 @@
+# Example local include for a GitLab mirror of RCO. For catalog use, replace
+# local with component: <instance>/<group>/<project>/rco@<immutable-version>.
+include:
+  - local: /templates/rco.yml
+    inputs:
+      # Replace this placeholder with a real trusted image digest.
+      image: registry.example.org/rco/runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      config: examples/gitlab/rco.yaml

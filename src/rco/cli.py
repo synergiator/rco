@@ -25,7 +25,10 @@ from rco.runner import (
 
 
 def _add_repo_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--repo", required=True, help="local repository path")
+    parser.add_argument(
+        "--repo", required=True,
+        help="repository path or hosted project locator (see repository.provider)",
+    )
     parser.add_argument("--base", default=None, help="base branch or commit (default: config)")
     parser.add_argument("--config", default=None, help="path to rco.yaml")
     parser.add_argument(

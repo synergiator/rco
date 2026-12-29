@@ -191,6 +191,35 @@ class GitHubConfig(BaseModel):
         return value.rstrip("/")
 
 
+class GitLabConfig(BaseModel):
+    """GitLab.com or self-managed HTTPS instance; tokens are environment-only."""
+
+    model_config = ConfigDict(extra="forbid")
+    instance: str = "https://gitlab.com"
+    cache_dir: str = ".rco/gitlab-cache"
+    token_env: str = "GITLAB_TOKEN"
+    remote: str | None = None  # Explicit local mirror template for offline testing.
+
+    @field_validator("instance")
+    @classmethod
+    def _instance_url(cls, value: str) -> str:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment):
+            raise ValueError("GitLab instance must be a credential-free HTTPS URL")
+        return value.rstrip("/")
+
+    @field_validator("remote")
+    @classmethod
+    def _local_mirror(cls, value: str | None) -> str | None:
+        if value is not None and (not value.startswith("/") or "{project}" not in value
+                                  or "://" in value):
+            raise ValueError("GitLab remote override must be an absolute local {project} template")
+        return value
+
+
 class RepositoryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -204,6 +233,7 @@ class RepositoryConfig(BaseModel):
     #: Settings for the ``github`` provider. Declaring them with ``provider: local`` is
     #: accepted but inert; nothing else reads them.
     github: GitHubConfig = Field(default_factory=GitHubConfig)
+    gitlab: GitLabConfig = Field(default_factory=GitLabConfig)
 
 
 class VerificationConfig(BaseModel):

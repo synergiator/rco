@@ -529,3 +529,9 @@ runs native parity tests and uploads raw comparison data. Timings are observatio
 pass/fail thresholds. The original end-to-end demo produced five verified local exports on
 this host. The full Python-only stack through the adaptive branch ran 849 tests successfully
 with four skips on Python 3.12.16 (three live Docker cases and one network case).
+
+## GitLab provider (local branch)
+
+Added strict, API-backed GitLab MR ingestion without changing the optimization domain or
+snapshot schema. See [GitLab provider](18-gitlab-provider.md). Verified with real local bare
+Git remotes and injected API payloads; live GitLab access was not available in this environment.

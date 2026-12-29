@@ -1,0 +1,46 @@
+# Opt-in alternative to the advisory component: independent confirmation runner.
+# Set RCO_RUNNER_IMAGE and RCO_CONFIRM_IMAGE to trusted digest-pinned images.
+# These images must contain RCO and its configured verification infrastructure.
+# Both config files are maintained on the protected branch, never read from candidate code.
+.rco-protected:
+  stage: test
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web")'
+    - when: never
+  allow_failure: true
+
+rco-search:
+  extends: .rco-protected
+  image:
+    name: $RCO_RUNNER_IMAGE
+    entrypoint: ['']
+  script:
+    - rco optimize --repo "$CI_PROJECT_PATH" --base "$CI_DEFAULT_BRANCH" --config rco.yaml --output .rco-results
+    - 'repo=$(python -c "import json; print(json.load(open(\".rco-results/report.json\"))[\"repository\"][\"path\"])")'
+    - python -m rco.gitlab_handoff pack --report .rco-results/report.json --repo "$repo" --output .rco-results/handoff
+  artifacts:
+    when: always
+    # Bundle includes source history: restrict artifacts to maintainers and private projects.
+    access: maintainer
+    expire_in: 1 day
+    paths:
+      - .rco-results/report.json
+      - .rco-results/report.md
+      - .rco-results/handoff/
+
+rco-confirm:
+  extends: .rco-protected
+  image:
+    name: $RCO_CONFIRM_IMAGE
+    entrypoint: ['']
+  needs:
+    - job: rco-search
+      artifacts: true
+  script:
+    - python -m rco.gitlab_handoff confirm --source .rco-results/handoff --config rco-confirm.yaml --output confirmation.json
+  artifacts:
+    when: always
+    access: maintainer
+    expire_in: 1 day
+    paths:
+      - confirmation.json
