@@ -32,6 +32,54 @@ ROOT = Path(__file__).resolve().parents[1]
 def _fixture(case: str = "all-compatible") -> dict:
     return fx.generate_fixtures()[case]
 
+def test_exact_adapter_honours_prefix_pruning():
+    from rco.benchmarks.adapters import AdapterContext, _run_exact
+    from rco.config import RunConfig
+    from rco.models import Candidate, Evaluation, Outcome
+    from rco.optimization import Relations
+    from tests.test_properties import snapshot_of
+
+    snapshot = snapshot_of(["1", "2", "3"])
+    seen: list[tuple[str, ...]] = []
+
+    def evaluate(order):
+        seen.append(tuple(order))
+        if order[:2] == ("1", "2"):
+            # A conclusive conflict after the first step certifies prefix ("1",).
+            return Evaluation(
+                Candidate(order), Outcome.MERGE_CONFLICT, 0,
+                attempt_outcomes=("MERGE_CONFLICT",),
+                merge_states=(
+                    {"step": 1, "pr_id": order[0], "ok": True, "commit": "c" * 40,
+                     "tree": "t" * 40},
+                    {"step": 2, "pr_id": order[1], "ok": False,
+                     "conflict_files": ("a",)},
+                ),
+            )
+        return Evaluation(
+            Candidate(order), Outcome.TEST_FAILURE, 0,
+            attempt_outcomes=("TEST_FAILURE",),
+        )
+
+    counts = {}
+    for prune in (False, True):
+        seen.clear()
+        config = RunConfig.model_validate({
+            "verification": {"backend": "local", "test": ["true"], "policy": "final",
+                             "attempts": 1},
+            "optimization": {"mode": "exact", "prefix_pruning": prune, "workers": 1,
+                             "max_evaluations": 50},
+        })
+        context = AdapterContext(
+            case_id="x", fixture={}, snapshot=snapshot,
+            ids=tuple(snapshot.canonical_ids), config=config, evaluate=evaluate,
+            relations=Relations(), budget=50, seed=1, ordering="canonical",
+        )
+        _run_exact(context)
+        counts[prune] = len(seen)
+    assert counts[True] < counts[False]
+
+
 def test_five_algorithms_are_registered_with_stable_interface():
     assert ALGORITHMS == ("fifo", "greedy-small", "random", "exact", "adaptive")
     assert adapter_names() == ALGORITHMS and set(ADAPTERS) == set(ALGORITHMS)

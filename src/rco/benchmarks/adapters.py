@@ -118,7 +118,12 @@ def _run_random(context: AdapterContext) -> BeamResult:
     )
 
 def _run_exact(context: AdapterContext) -> SearchResult:
-    return exhaustive_search(
+    # Match the production dispatch: prefix_pruning swaps in the streaming sweep that cuts
+    # identical ordered starts after a certified conflict or failed intermediate gate.
+    from rco.search.prefix import prefix_search
+
+    exact = prefix_search if context.config.optimization.prefix_pruning else exhaustive_search
+    return exact(
         context.ids, snapshot=context.snapshot, config=context.config,
         evaluate=context.evaluate, relations=context.relations,
     )

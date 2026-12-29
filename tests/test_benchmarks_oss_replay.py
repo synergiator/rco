@@ -78,6 +78,80 @@ def test_report_extras_oracle_coverage_and_reproducibility(fixture_repo, tmp_pat
     assert first_ids == second_ids
 
 
+def test_manifest_optimization_options_reach_the_run_config(fixture_repo):
+    repo, manifest = fixture_repo, _manifest(fixture_repo)
+    validated = validate_manifest(manifest)
+    assert validated["optimization"] == {}
+    assert oss_replay._config(validated).optimization.adaptive.rounds == 0
+    assert oss_replay._config(validated).optimization.prefix_pruning is False
+
+    options = {
+        "mode": "exact",
+        "prefix_pruning": True,
+        "object_integration": True,
+        "adaptive": {"rounds": 4, "width": 8, "bayesian": True, "overlap_cost": 0.5},
+    }
+    validated = validate_manifest(_manifest(repo, optimization=options))
+    config = oss_replay._config(validated)
+    assert config.optimization.mode.value == "exact"
+    assert config.optimization.prefix_pruning is True
+    assert config.optimization.object_integration is True
+    assert config.optimization.adaptive.rounds == 4
+    assert config.optimization.adaptive.width == 8
+    assert config.optimization.adaptive.overlap_cost == 0.5
+    assert config.optimization.max_evaluations == manifest["budget"]
+    assert config.optimization.ordering.value == manifest["ordering"]
+
+    assert "budget" not in (validated.get("optimization") or {})
+    for bad in (
+        {"mode": "exact", "unknown": 1},
+        {"workers": 4},
+        {"mode": "budgeted", "adaptive": {"rounds": -1}},
+        {"max_evaluations": 1},
+        {"ordering": "permutation"},
+        {"relations": []},
+        "fast",
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            validate_manifest(_manifest(repo, optimization=bad))
+
+
+def test_manifest_optimization_reaches_the_replay_report(fixture_repo, tmp_path):
+    repo = fixture_repo
+    manifest = _manifest(
+        repo,
+        algorithms=["adaptive"],
+        optimization={"mode": "budgeted", "adaptive": {"rounds": 2, "width": 4}},
+    )
+    report = run_manifest(manifest, output_dir=tmp_path / "forwarded")
+    assert report["status"] == "COMPLETE"
+    assert report["provenance"]["optimization"]["adaptive"]["rounds"] == 2
+    row = next(r for r in report["results"] if r["algorithm"] == "adaptive")
+    assert row["verification_outcome"] == "PASS"
+
+
+def test_manifest_object_integration_actually_runs_in_the_replay(fixture_repo, tmp_path):
+    repo = fixture_repo
+    baseline = run_manifest(
+        _manifest(repo, algorithms=["exact"], optimization={"mode": "exact",
+                                                            "object_integration": False}),
+        output_dir=tmp_path / "plain",
+    )
+    preview = run_manifest(
+        _manifest(repo, algorithms=["exact"], optimization={"mode": "exact",
+                                                            "object_integration": True}),
+        output_dir=tmp_path / "preview",
+    )
+    assert baseline["status"] == preview["status"] == "COMPLETE"
+    plain_row = baseline["results"][0]
+    preview_row = preview["results"][0]
+    assert plain_row["selected_ids"] == preview_row["selected_ids"]
+    assert plain_row["tree_sha"] == preview_row["tree_sha"]
+    assert plain_row["object_candidates"] == 0
+    assert preview_row["object_candidates"] > 0
+    assert (tmp_path / "preview" / "report.csv").is_file()
+
+
 def test_unavailable_artifacts_yield_blocked_status(fixture_repo, tmp_path, monkeypatch):
     report = run_manifest(_manifest(fixture_repo, repository=str(tmp_path / "missing")),
                           output_dir=tmp_path / "blocked")

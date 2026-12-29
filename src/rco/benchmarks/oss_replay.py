@@ -11,13 +11,17 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from rco import git_ops
 from rco.benchmarks import adapters as benchmark_adapters
 from rco.benchmarks import fixtures as fx
-from rco.config import Backend, RunConfig
+from rco.config import Backend, OptimizationConfig, RunConfig
+from rco.errors import ConfigError
 from rco.models import Evaluation, Outcome, PullRequest, Snapshot
 from rco.optimization import Relations
-from rco.runner import evaluate_candidate
+from rco.runner import EvaluatorStats, evaluate_candidate
+from rco.store import Store
 from rco.verification import BackendUnavailable, Verifier
 
 OS_REPLAY_ADAPTER = "oss-replay"
@@ -26,6 +30,32 @@ _SHA = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _DIGEST = re.compile(r"^(?:.*@)?sha256:[0-9a-f]{64}$")
 _INLINE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 _GATE_CATEGORIES = ("setup", "build", "test")
+#: Top-level optimization fields the replay owns. Budget, ordering and seed are the manifest's
+#: own fields and workers are fixed to one so a row is reproducible; ``relations`` is oracle
+#: input the blind runtime must never receive. An ``optimization`` block may not restate them.
+_DERIVED_OPTIMIZATION_FIELDS = frozenset(
+    ("max_evaluations", "ordering", "seed", "workers", "relations"))
+
+
+def _optimization(raw: Any) -> dict[str, Any]:
+    """Validate the manifest's optional optimization block and echo it back as plain JSON.
+
+    The block configures the shared search stages introduced by the performance stack
+    (``adaptive``, ``prefix_pruning``, ``object_integration`` and the rest of
+    :class:`OptimizationConfig`). Fields the replay derives are rejected so two sources can
+    never disagree. Validation runs against the real model, so an unknown or out-of-range
+    option is refused before any repository write or gate runs.
+    """
+    if raw is None:
+        return {}
+    _require(isinstance(raw, Mapping), "oss-replay optimization must be an object")
+    reserved = sorted(_DERIVED_OPTIMIZATION_FIELDS.intersection(raw))
+    _require(not reserved, f"oss-replay optimization cannot set {', '.join(reserved)}")
+    try:
+        parsed = OptimizationConfig.model_validate(dict(raw))
+    except (ConfigError, ValidationError) as exc:
+        raise ValueError(f"oss-replay optimization invalid: {exc}") from exc
+    return parsed.model_dump(mode="json", exclude_defaults=True)
 
 
 def _require(condition: bool, message: str) -> None:
@@ -109,25 +139,32 @@ def validate_oss_replay_manifest(manifest: Any) -> dict[str, Any]:
     _require(isinstance(algorithms, list) and bool(algorithms)
              and all(isinstance(a, str) for a in algorithms)
              and {a.lower() for a in algorithms} <= SUPPORTED_ALGORITHMS, "bad algorithms")
+    optimization = _optimization(manifest.get("optimization"))
     return {
         "repository": repo, "repository_ready": ready, "base_sha": base_sha,
         "pr_heads": pr_heads, "backend": backend, "policy": policy,
         "trusted_local": trusted_local, "commands": commands, "image": image,
         "image_digest": image_digest, "ordering": ordering, "seed": seed, "budget": budget,
         "algorithms": [item.lower() for item in algorithms],
+        "optimization": optimization,
         "declared_categories": [key for key in _GATE_CATEGORIES if commands[key]]}
 
 
 def _config(validated: Mapping[str, Any]) -> RunConfig:
+    # The replay owns budget, ordering, seed and worker count; the manifest's validated
+    # optimization block supplies the only other fields (search stages, behavior switches).
+    optimization = {
+        **validated.get("optimization", {}),
+        "ordering": validated["ordering"],
+        "max_evaluations": validated["budget"], "seed": validated["seed"], "workers": 1,
+    }
     return RunConfig.model_validate({
         "verification": {
             "backend": validated["backend"], "policy": validated["policy"],
             **validated["commands"], "image": validated["image"],
             "image_digest": validated["image_digest"],
             "allow_untrusted_local": not validated["trusted_local"]},
-        "optimization": {
-            "mode": "budgeted", "ordering": validated["ordering"],
-            "max_evaluations": validated["budget"], "seed": validated["seed"], "workers": 1}})
+        "optimization": optimization})
 
 
 def _snapshot(repo: Path, validated: Mapping[str, Any]) -> Snapshot:
@@ -173,6 +210,7 @@ def _provenance(manifest: Mapping[str, Any], validated: Mapping[str, Any], outpu
         "base_sha": validated["base_sha"], "pr_heads": dict(validated["pr_heads"]),
         "seed": validated["seed"], "budget": validated["budget"],
         "ordering": validated["ordering"], "algorithms": list(validated["algorithms"]),
+        "optimization": dict(validated.get("optimization", {})),
         "verification": verification, "output_dir": str(output),
         "oracle_source": "none: real history has no independent oracle; certified bounds only"}
 
@@ -206,6 +244,12 @@ def _run_algorithm_row(algorithm: str, manifest: Mapping[str, Any],
         work_root=output / "worktrees", run_id=f"oss-{algorithm}", namespace="ossreplay")
     cache: dict[tuple[str, ...], Evaluation] = {}
     coverage = {key: False for key in validated["declared_categories"]}
+    # The per-row evaluator supplies the same seams the production runner does: a scoped
+    # stats recorder and a prefix store, so object previews (which require one) and prefix
+    # reuse can actually engage when the manifest opts in. The store lives beside this row's
+    # output and is discarded with it, keeping rows independent and reproducible.
+    stats = EvaluatorStats()
+    prefix_store = Store(output / f"prefix-{algorithm}.sqlite3")
 
     def evaluate(order: tuple[str, ...]) -> Evaluation:
         key = tuple(order)
@@ -213,7 +257,7 @@ def _run_algorithm_row(algorithm: str, manifest: Mapping[str, Any],
             return replace(cache[key], from_cache=True)
         evaluation = evaluate_candidate(
             repo=clone, snapshot=snapshot, config=config, verifier=verifier, allocator=allocator,
-            order=key)
+            order=key, stats=stats, prefix_store=prefix_store)
         coverage.update({s.category: True for s in evaluation.steps
                          if s.category in coverage and not s.start_failed})
         cache[key] = evaluation
@@ -227,7 +271,10 @@ def _run_algorithm_row(algorithm: str, manifest: Mapping[str, Any],
         relations=Relations(), budget=budget, seed=validated["seed"],
         ordering=validated["ordering"], cache_mode="cold")
     started_at, started_cpu = time.perf_counter(), time.process_time()
-    result = adapter.run(context)
+    try:
+        result = adapter.run(context)
+    finally:
+        prefix_store.close()
     elapsed = max(time.perf_counter() - started_at, 0.0)
     cpu_seconds = max(time.process_time() - started_cpu, 0.0)
     selected = tuple(getattr(result, "selected", ()) or ())
@@ -255,7 +302,20 @@ def _run_algorithm_row(algorithm: str, manifest: Mapping[str, Any],
         "evaluations": evaluations, "budget": budget, "cache_mode": "cold",
         "cache_hits": int(getattr(result, "cache_hits", 0) or 0),
         "tree_sha": tree_sha, "cpu_seconds": round(cpu_seconds, 6),
-        "elapsed_seconds": round(elapsed, 6), "derived": False, "reasons": {
+        "elapsed_seconds": round(elapsed, 6), "derived": False,
+        "git_merges": stats.git_merges,
+        "test_executions": stats.test_executions,
+        "object_candidates": stats.object_candidates,
+        "object_steps": stats.object_steps,
+        "object_fallbacks": stats.object_fallbacks,
+        "object_rechecks": stats.object_rechecks,
+        "prefix_reuses": stats.prefix_reuses,
+        "prefix_steps_reused": stats.prefix_steps_reused,
+        "orders_pruned": sum(
+            p["pruned"] for p in getattr(result, "proofs", []) or []
+            if p.get("kind") == "ordered_prefix"
+        ),
+        "reasons": {
             "oracle_optimum": "no independent oracle for real history; never invented",
             "oracle_gap_percent": "oracle optimum is unknown",
             "tree_sha": "real Git integration tree of the selected order"}}
