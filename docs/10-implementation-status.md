@@ -530,8 +530,11 @@ pass/fail thresholds. The original end-to-end demo produced five verified local 
 this host. The full Python-only stack through the adaptive branch ran 849 tests successfully
 with four skips on Python 3.12.16 (three live Docker cases and one network case).
 
-## GitLab provider (local branch)
+## GitLab provider
 
 Added strict, API-backed GitLab MR ingestion without changing the optimization domain or
-snapshot schema. See [GitLab provider](18-gitlab-provider.md). Verified with real local bare
-Git remotes and injected API payloads; live GitLab access was not available in this environment.
+snapshot schema, plus the advisory CI component, exact-commit bundle handoff, read-only merge
+train advisor, offline train replay and explicit dependency/closing-issue advice. See
+[GitLab provider](18-gitlab-provider.md). Verified with real local bare Git remotes and injected
+API payloads; live GitLab access and a live GitLab CI lint/runner run were not available in this
+environment.

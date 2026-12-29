@@ -79,13 +79,17 @@ configuration is reported as `build-verified` (`tested: false`), not as tested.
 ```yaml
 version: 1
 repository:
-  provider: local               # local | github
+  provider: local               # local | github | gitlab
   base: main
   include_drafts: false
   # github:                     # github provider only
   #   cache_dir: .rco/github-cache
   #   remote: https://github.com/{owner}/{name}.git
   #   token_env: GITHUB_TOKEN
+  # gitlab:                     # gitlab provider only (gitlab.com or self-managed HTTPS)
+  #   instance: https://gitlab.com
+  #   cache_dir: .rco/gitlab-cache
+  #   token_env: GITLAB_TOKEN
 verification:
   policy: final                 # final | incremental
   backend: local                # local | container
@@ -114,8 +118,15 @@ resources:
 Candidate PRs come from `refs/heads/pr/<id>` in a local repository, or from GitHub with
 `provider: github` (`rco inspect --repo owner/name`), which mirrors `refs/pull/<n>/head` into a
 provider-owned clone. Without `GITHUB_TOKEN` the GitHub provider cannot tell merged or closed PRs
-from open ones, and says so in the snapshot notes. Relations accept `must_include`,
-`must_exclude`, `incompatible`, `depends_on` and `group`.
+from open ones, and says so in the snapshot notes. GitLab works the same way with
+`provider: gitlab` (`rco inspect --repo group/subgroup/project`, nested namespaces and HTTPS URLs
+accepted): open MRs are listed per target branch over the API, each `refs/merge-requests/<iid>/head`
+is fetched into a per-snapshot bare cache and checked against the API SHA, and drafts and
+include/exclude filters use numeric IIDs. A read-only `GITLAB_TOKEN` (`read_api`,
+`read_repository`) is needed for private projects; the official GitLab merge train (MR queue order,
+stale-aware comparison, offline queue replay) and explicit dependency/closing-issue advice are
+read-only helpers, never merge authorization ([gitlab provider](docs/18-gitlab-provider.md)).
+Relations accept `must_include`, `must_exclude`, `incompatible`, `depends_on` and `group`.
 
 ## Results from the synthetic fixtures
 
@@ -144,7 +155,7 @@ provider → immutable snapshot → optimizer → scheduler → isolated Git mer
 | Module | Responsibility |
 | --- | --- |
 | `models.py` | typed contracts: `Snapshot`, `PullRequest`, `Candidate`, `Evaluation`, `Outcome`, `Status` |
-| `providers/` | where PRs come from: `local` and `github`, selected by name, always yielding a local repository ([seam](docs/12-provider-seam.md), [github](docs/14-github-provider.md)) |
+| `providers/` | where PRs come from: `local`, `github` and `gitlab`, selected by name, always yielding a local repository ([seam](docs/12-provider-seam.md), [github](docs/14-github-provider.md), [gitlab](docs/18-gitlab-provider.md)) |
 | `config.py` | declared policy, validation, config and environment digests |
 | `git_ops.py` | snapshot pinning, worktree isolation, ordered integration, ref/bundle export |
 | `verification.py` | declared gates, local and container backends, outcome classification |
@@ -161,7 +172,7 @@ Further reading: [formal model](docs/01-formal-model.md),
 [roadmap](docs/08-roadmap.md), [references](docs/09-references.md),
 [implementation status](docs/10-implementation-status.md), [provider seam](docs/12-provider-seam.md),
 [CP-SAT bounds](docs/13-cp-sat-bounds.md), [GitHub provider](docs/14-github-provider.md),
-[checkpointed resume](docs/15-checkpointed-resume.md).
+[checkpointed resume](docs/15-checkpointed-resume.md), [GitLab provider](docs/18-gitlab-provider.md).
 
 ## Safety
 
