@@ -1,0 +1,33 @@
+spec:
+  inputs:
+    image:
+      description: 'Trusted RCO runner image, pinned by digest; includes Git and selected verification tooling'
+      regex: '^.+@sha256:[0-9a-f]{64}$'
+    config:
+      description: 'Maintainer-controlled RCO configuration checked out on the protected default branch'
+      default: 'rco.yaml'
+    job-name:
+      default: 'rco-optimize'
+    stage:
+      default: 'test'
+---
+'$[[ inputs.job-name ]]':
+  stage: $[[ inputs.stage ]]
+  image:
+    name: $[[ inputs.image ]]
+    entrypoint: ['']
+  variables:
+    RCO_CONFIG_PATH: $[[ inputs.config ]]
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web")'
+      when: on_success
+    - when: never
+  script:
+    - 'rco optimize --repo "$CI_PROJECT_PATH" --base "$CI_DEFAULT_BRANCH" --config "$RCO_CONFIG_PATH" --output .rco-results'
+  artifacts:
+    when: always
+    paths:
+      - .rco-results/report.json
+      - .rco-results/report.md
+    expire_in: 7 days
+  allow_failure: true

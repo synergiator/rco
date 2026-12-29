@@ -42,3 +42,25 @@ into, as for GitHub. The local mirror override is a fixture/development setting 
 References: https://docs.gitlab.com/api/merge_requests/ ;
 https://docs.gitlab.com/user/project/merge_requests/merge_request_troubleshooting/ ;
 https://docs.gitlab.com/security/tokens/access_token_scopes/ .
+
+## Run RCO on a GitLab runner (advisory component)
+
+`templates/rco.yml` is a CI/CD component with inputs for the job name, stage, config path and
+an immutable, maintainer-supplied RCO runner image. See `examples/gitlab/` for configuration
+and an example include. For a released GitLab component, use a pinned version of its component
+repository; the example is a local include, not a published catalog item.
+
+The job runs only for scheduled or manually initiated pipelines on the protected default branch.
+It does not run in fork/MR pipelines, does not gate merges, and retains only JSON/Markdown reports.
+The configured instance must match the target GitLab instance; set it explicitly in YAML for
+self-managed installations. `GITLAB_TOKEN` should be masked/protected and read-only.
+
+Use a dedicated runner and an image that contains RCO, Git and the required verification backend.
+The stock application Dockerfile is not an all-in-one verification runner. For container gates,
+provision an isolated, preferably rootless container runtime explicitly; do not expose a host
+Docker socket or sensitive network/credentials to untrusted candidate code. Local gates are
+appropriate only for trusted changes with the explicit existing opt-in. Component eligibility
+rules do not by themselves create a sandbox. The CI component is advisory; no push, no MR writes.
+
+The template was checked as YAML and its security-relevant rule/artifact properties tested
+locally. A real GitLab CI lint and runner smoke test are still required.
