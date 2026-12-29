@@ -20,3 +20,13 @@ def test_component_is_opt_in_protected_and_advisory():
     assert '"$RCO_CONFIG_PATH"' in job['script'][0]
     assert '"$CI_PROJECT_PATH"' in job['script'][0]
     assert 'git push' not in str(job)
+
+
+def test_hybrid_example_transfers_only_by_artifacts():
+    jobs = yaml.safe_load((ROOT / 'examples/gitlab/hybrid-ci.yml').read_text())
+    search = jobs['rco-search']
+    assert search['artifacts']['access'] == 'maintainer'
+    assert any('gitlab_handoff pack' in item for item in search['script'])
+    assert jobs['rco-confirm']['needs'] == [{'job': 'rco-search', 'artifacts': True}]
+    assert any('gitlab_handoff confirm' in item for item in jobs['rco-confirm']['script'])
+    assert 'git push' not in str(jobs)

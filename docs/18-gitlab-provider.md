@@ -64,3 +64,28 @@ rules do not by themselves create a sandbox. The CI component is advisory; no pu
 
 The template was checked as YAML and its security-relevant rule/artifact properties tested
 locally. A real GitLab CI lint and runner smoke test are still required.
+
+## Independent CI confirmation (hybrid handoff)
+
+The first hybrid integration intentionally does not trigger remote pipelines during the search.
+An operator can transfer the final verified candidate as a Git bundle to a second, independent
+runner job, avoiding speculative pushes or write tokens. `examples/gitlab/hybrid-ci.yml` is an
+opt-in example, not part of the default component. The worker must be trusted, have its own
+maintainer-defined `rco-confirm.yaml`, and use appropriate isolation. Use private projects and
+restricted artifact access: a full bundle can disclose source history.
+
+```sh
+python -m rco.gitlab_handoff pack --report .rco-results/report.json \
+  --repo /path/to/snapshot.git --output handoff
+python -m rco.gitlab_handoff confirm --source handoff \
+  --config rco-confirm.yaml --output confirmation.json
+```
+
+Packing checks the local immutable export ref, RC commit and tree. The confirmation worker
+checks the bundle hash and imported commit/tree before freshly checking out each attempt and
+running the trusted gates. It supports final-policy gates only; incremental-policy confirmation
+would need to verify every intermediate state. A differing outcome across attempts is FLAKY.
+The receipt records its own verification contract, and never modifies optimizer evidence,
+optimality, or merge readiness. It is not a signature or proof of artifact authenticity; trust
+in the CI artifact channel and worker is required. Remote search-time dispatch and budgeted
+asynchronous scheduling remain a separate future feature.
