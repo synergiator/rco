@@ -369,3 +369,9 @@ contains a freshly verified candidate.
 - **M4 (in progress)** — Paginated GitHub ingestion with fork refs: **done**
   ([`14-github-provider.md`](14-github-provider.md)). Still open: configuration discovery,
   explicit offline snapshot export/import as a command, and a bounded public-OSS demonstration.
+
+## GitLab provider (local branch)
+
+Added strict, API-backed GitLab MR ingestion without changing the optimization domain or
+snapshot schema. See [GitLab provider](18-gitlab-provider.md). Verified with real local bare
+Git remotes and injected API payloads; live GitLab access was not available in this environment.
