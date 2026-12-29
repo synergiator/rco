@@ -89,3 +89,29 @@ The receipt records its own verification contract, and never modifies optimizer 
 optimality, or merge readiness. It is not a signature or proof of artifact authenticity; trust
 in the CI artifact channel and worker is required. Remote search-time dispatch and budgeted
 asynchronous scheduling remain a separate future feature.
+
+## Merge train advisor
+
+The optional `rco.gitlab_train` module reads the target branch's active queue, sorted by train
+car ID (not MR IID). It fails closed if the API is unavailable or the train is empty. GitLab's
+merge trains API requires an eligible tier and role. Plan mode emits only a config patch:
+
+```sh
+python -m rco.gitlab_train --repo group/project --config rco.yaml > train-plan.json
+```
+
+Apply the `repository_patch` to the trusted config, then run `rco optimize` with that config.
+Use incremental verification and guided/permutation ordering when investigating reorderings.
+Compare the resulting report against a fresh train and pinned snapshot:
+
+```sh
+python -m rco.gitlab_train --repo group/project --config rco.yaml --report .rco/report.json
+```
+
+The comparison rejects stale base/eligible head/eligible cohort identities and non-fresh verdicts. It reports
+queue differences, deferred IIDs (not proof of incompatibility), and the cumulative prefixes
+associated with failed pipelines. It does not change train membership or assert that all GitLab
+merge policies are satisfied. Native pipeline status is context, never a proof-producing input.
+The REST list provides order via ascending car ID; read-only access may be unavailable on
+lower tiers. See https://docs.gitlab.com/api/merge_trains/ and
+https://docs.gitlab.com/ci/pipelines/merge_trains/ .
