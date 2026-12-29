@@ -75,6 +75,13 @@ def validate_oss_replay_manifest(manifest: Any) -> dict[str, Any]:
     for pr_id, sha in raw_heads.items():
         _require(isinstance(pr_id, str) and bool(pr_id.strip()), f"bad pr id {pr_id!r}")
         pr_heads[pr_id] = _identity(f"pr_heads[{pr_id!r}]", sha, repo, ready)
+    # JSON object key order is not a portable queue representation. Historical train
+    # manifests explicitly record the observed queue independently of MR IIDs.
+    queue_order = manifest.get("queue_order", list(pr_heads))
+    _require(isinstance(queue_order, list) and all(isinstance(i, str) for i in queue_order)
+             and len(queue_order) == len(pr_heads) and set(queue_order) == set(pr_heads),
+             "oss-replay queue_order must be a permutation of pr_heads")
+    pr_heads = {iid: pr_heads[iid] for iid in queue_order}
     verification = manifest.get("verification")
     _require(isinstance(verification, Mapping), "oss-replay manifest missing verification")
     _require("trusted_local" in verification and isinstance(verification["trusted_local"], bool),
@@ -111,7 +118,8 @@ def validate_oss_replay_manifest(manifest: Any) -> dict[str, Any]:
              and {a.lower() for a in algorithms} <= SUPPORTED_ALGORITHMS, "bad algorithms")
     return {
         "repository": repo, "repository_ready": ready, "base_sha": base_sha,
-        "pr_heads": pr_heads, "backend": backend, "policy": policy,
+        "pr_heads": pr_heads, "queue_order": list(queue_order),
+        "backend": backend, "policy": policy,
         "trusted_local": trusted_local, "commands": commands, "image": image,
         "image_digest": image_digest, "ordering": ordering, "seed": seed, "budget": budget,
         "algorithms": [item.lower() for item in algorithms],
@@ -171,6 +179,8 @@ def _provenance(manifest: Mapping[str, Any], validated: Mapping[str, Any], outpu
         "manifest": manifest.get("name", ""), "adapter": OS_REPLAY_ADAPTER,
         "mode": "offline", "repository": str(validated["repository"]),
         "base_sha": validated["base_sha"], "pr_heads": dict(validated["pr_heads"]),
+        "queue_order": list(validated["queue_order"]),
+        "observation": manifest.get("observation"),
         "seed": validated["seed"], "budget": validated["budget"],
         "ordering": validated["ordering"], "algorithms": list(validated["algorithms"]),
         "verification": verification, "output_dir": str(output),

@@ -115,3 +115,22 @@ merge policies are satisfied. Native pipeline status is context, never a proof-p
 The REST list provides order via ascending car ID; read-only access may be unavailable on
 lower tiers. See https://docs.gitlab.com/api/merge_trains/ and
 https://docs.gitlab.com/ci/pipelines/merge_trains/ .
+
+## Replay a queue observation offline
+
+`python -m rco.gitlab_replay --repo group/project --config rco.yaml --output train.json`
+freezes the current active queue and exact Git snapshot into an existing `oss-replay` manifest.
+The manifest has an explicit `queue_order` array (not JSON object key order). Keep the pinned
+bare cache alongside the manifest; its absolute `repository` path can be updated after copying
+that cache to a different machine. Use the existing offline benchmark command/adapter to replay
+FIFO versus adaptive RCO under the same budget and gates. Only settings supported by the replay
+adapter are accepted; a complex environment or custom resources are rejected, not silently
+simplified. For a real historical train, capture the immutable observation before it changes;
+current API state is not a reconstruction of past MR heads. The FIFO baseline is RCO's greedy
+simulation of a queue, not a simulator of GitLab's entire pipeline scheduler.
+
+Measured synthetic Git fixture (`test_frozen_queue_beats_fifo_with_reordering`): an observed
+queue `[2,1]` has a consumer preceding its required symbol rename. Under the same incremental
+policy and 12-evaluation budget, FIFO selects `[1]`, exhaustive permutation search finds
+`[1,2]`. This is a fixture-level feasibility demonstration, not production performance evidence.
+The replay reports no invented historical oracle.
