@@ -22,6 +22,16 @@ class TrainCar:
     iid: str
     pipeline_status: str | None
     pipeline_sha: str | None
+    status: str | None = None
+
+
+def _merge_trains_enabled(provider: GitLabProvider, project: str) -> bool | None:
+    """Probe the project setting; None when the probe itself is inconclusive."""
+    url = f'{provider.settings.instance}/api/v4/projects/{quote(project, safe="")}'
+    status, payload = provider.api(url, provider._headers())
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload.get('merge_trains_enabled') is True
 
 
 def read_train(provider: GitLabProvider, project: str, base: str) -> tuple[TrainCar, ...]:
@@ -39,17 +49,23 @@ def read_train(provider: GitLabProvider, project: str, base: str) -> tuple[Train
             if not isinstance(row, dict):
                 raise ProviderError('invalid merge train response')
             mr, pipeline = row.get('merge_request'), row.get('pipeline') or {}
+            train_status = row.get('status')
             if (not isinstance(mr, dict) or type(mr.get('iid')) is not int
                     or mr['iid'] <= 0 or type(row.get('id')) is not int or row['id'] <= 0
                     or row.get('target_branch') != base or mr.get('state') != 'opened'
-                    or not isinstance(pipeline, dict)):
+                    or not isinstance(pipeline, dict)
+                    or (train_status is not None and not isinstance(train_status, str))):
                 raise ProviderError('invalid or changing merge train response; retry')
             cars.append(TrainCar(row['id'], str(mr['iid']), pipeline.get('status'),
-                                 pipeline.get('sha')))
+                                 pipeline.get('sha'), train_status))
         if len(rows) < 100:
             if (len({car.id for car in cars}) != len(cars)
                     or len({car.iid for car in cars}) != len(cars)):
                 raise ProviderError('duplicate merge train entries; retry')
+            if not cars and _merge_trains_enabled(provider, project) is False:
+                raise ProviderError(
+                    'merge trains are not enabled for this project '
+                    '(Premium tier or Maintainer role), not an empty train')
             return tuple(sorted(cars, key=lambda car: car.id))
     raise ProviderError('merge train pagination cap reached')
 

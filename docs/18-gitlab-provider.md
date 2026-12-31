@@ -113,7 +113,13 @@ queue differences, deferred IIDs (not proof of incompatibility), and the cumulat
 associated with failed pipelines. It does not change train membership or assert that all GitLab
 merge policies are satisfied. Native pipeline status is context, never a proof-producing input.
 The REST list provides order via ascending car ID; read-only access may be unavailable on
-lower tiers. See https://docs.gitlab.com/api/merge_trains/ and
+lower tiers. Each car carries GitLab's train-level `status` (`idle`/`fresh`/`stale`)
+separately from its pipeline status; it is surfaced in `observed_train` and an absent value
+stays `null`. An empty active list is probed against the project setting,
+`merge_trains_enabled`: a false or absent setting fails with "merge trains are not enabled for
+this project (Premium tier or Maintainer role)" rather than "no active train MRs"; an
+inconclusive probe leaves the list empty so `scope_config` still fails closed. The probe is
+skipped when the list is non-empty. See https://docs.gitlab.com/api/merge_trains/ and
 https://docs.gitlab.com/ci/pipelines/merge_trains/ .
 
 ## Replay a queue observation offline
