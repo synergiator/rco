@@ -286,7 +286,10 @@ def normalise_image_reference(image: str | None, image_digest: str | None) -> st
         return image or ""
     if "@" in image_digest:
         return image_digest
-    repository = (image or "").split(":")[0]
+    # Strip only a tag on the final path segment; a registry port (``host:5000/name``) is part
+    # of the repository name and must survive.
+    base, slash, last = (image or "").rpartition("/")
+    repository = f"{base}{slash}{last.split(':', 1)[0]}"
     return f"{repository}@{image_digest}" if repository else image_digest
 
 

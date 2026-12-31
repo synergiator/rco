@@ -1,0 +1,73 @@
+{
+  "adapter": "oss-replay",
+  "algorithms": [
+    "fifo",
+    "greedy-small",
+    "random",
+    "adaptive",
+    "exact"
+  ],
+  "base_sha": "7d68f8118b9099d680cbdaebad55c233cee5071a",
+  "budget": 24,
+  "case": "cstp-open-pr-queue-20261231",
+  "name": "cstp-open-pr-queue-20261231",
+  "offline": true,
+  "optimization": {
+    "adaptive": {
+      "bayesian": true,
+      "overlap_cost": 0.5,
+      "rounds": 4,
+      "sampler": "anneal",
+      "width": 8
+    },
+    "exhaustive_limit": 24,
+    "object_integration": true,
+    "prefix_pruning": true
+  },
+  "ordering": "canonical",
+  "pr_heads": {
+    "153": "b9b93095a9c5f20d27b46d564f1f464e19dc8f25",
+    "155": "1e32af408c0f2da7057723b439232f106ca49d86",
+    "253": "409cdac8a7673c4ea76ab20a8909a90c3e7b5cfa",
+    "297": "feca20f7a5432629a5c354698e2af4349af313da",
+    "314": "514872137d49adef96aba5ed2057c9d4a9fa6359",
+    "342": "cada7d6cd50b04ca787ae37debcbdcbe5286505c",
+    "343": "2bdf03c1e1b54358eb3f895dab48f319db15a84d",
+    "344": "5c116ca351823de55deb0229939f0c7da66ea54f",
+    "345": "40ab1b774e700da9ffecdee80d9748fdc0e25c34",
+    "346": "18eca2b039ac4fe49880af6bb49ae4bb3b6a5b48",
+    "347": "960b21304b4e0f14b09c694942e228a392cb22fb",
+    "348": "4f4572976280c94c3c0f7a2c78e1761fab5e071d",
+    "349": "f886d225a8461a91868bab9ea9f5a840e9c396c9",
+    "351": "6037568c94e795b599e850714545336bd1cc938a",
+    "352": "23f98ced122bfdb1a9f03f3b91c634dd912181f4",
+    "353": "43a3c01773a93c6541b995e895000e0aadbb7693",
+    "354": "7245ed9784d5527f6ee78d4f5515772f70ae4933",
+    "357": "45b1cf62e5b8e0e137f2358a33eee6a0b3ba2346",
+    "359": "8010db435a00d5125dd1d6b08a5425a88df2814e",
+    "360": "36086afa2d12368f9537425df49a0839e987a33c",
+    "362": "fbe976d585f449a15d782a74075409f8bb841be4",
+    "369": "977ef6a4995bfc26370625a9b54e5fe8db7cca10",
+    "371": "7625b40669748df0394fc3591ae61a760240180e",
+    "372": "75e895104b1cda8c12835b89306be0bb4d2f86e8"
+  },
+  "repository": "benchmark-data/cstp-rco",
+  "seed": 17,
+  "verification": {
+    "backend": "container",
+    "build": [
+      "export HOME=/tmp GOCACHE=/workspace/.rco-gocache GOBIN=/workspace/.rco-bin TMPDIR=/workspace/.rco-tmp GOMODCACHE=/opt/gomodcache GOPROXY=off GOTOOLCHAIN=local; make build"
+    ],
+    "image": "127.0.0.1:5000/cstp-rco-golang",
+    "image_digest": "sha256:c8f13211b0b02ef4435f924e27b9fa68384acde5426393e7a153aaaa1cc66f27",
+    "policy": "final",
+    "setup": [
+      "export HOME=/tmp GOCACHE=/workspace/.rco-gocache GOBIN=/workspace/.rco-bin TMPDIR=/workspace/.rco-tmp GOMODCACHE=/opt/gomodcache GOPROXY=off GOTOOLCHAIN=local; mkdir -p $TMPDIR $GOBIN $GOCACHE && cp -a /opt/gocache/. $GOCACHE/"
+    ],
+    "test": [
+      "export HOME=/tmp GOCACHE=/workspace/.rco-gocache GOBIN=/workspace/.rco-bin TMPDIR=/workspace/.rco-tmp GOMODCACHE=/opt/gomodcache GOPROXY=off GOTOOLCHAIN=local; make test"
+    ],
+    "trusted_local": false
+  },
+  "version": 1
+}

@@ -25,6 +25,10 @@ REPORT_COLUMNS = (
     "selected_ids", "lower_bound", "upper_bound", "oracle_optimum", "oracle_gap_percent",
     "evaluations", "budget", "cache_hits", "cache_mode", "tree_sha", "cpu_seconds",
     "elapsed_seconds", "derived",
+    # Search-stage accounting: real Git merges, gate steps and the prefix/object stage counters
+    # (zero for adapters that do not use the shared evaluator pipeline).
+    "git_merges", "test_executions", "object_candidates", "object_steps", "object_fallbacks",
+    "object_rechecks", "prefix_reuses", "prefix_steps_reused", "orders_pruned",
 )
 
 

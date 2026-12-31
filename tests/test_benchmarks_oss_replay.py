@@ -1,11 +1,15 @@
+import json
 import socket
 import urllib.request
+from pathlib import Path
 
 import pytest
 
 from rco.benchmarks import oss_replay, run_manifest, validate_manifest
 from rco.verification import BackendUnavailable
 from tests import fixtures
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -152,6 +156,25 @@ def test_manifest_object_integration_actually_runs_in_the_replay(fixture_repo, t
     assert (tmp_path / "preview" / "report.csv").is_file()
 
 
+def test_report_csv_carries_search_stage_accounting_and_adaptive_stats(repo_factory, tmp_path):
+    repo = repo_factory(fixtures.build_textual_conflict)
+    manifest = _manifest(
+        repo,
+        algorithms=["adaptive"],
+        optimization={"adaptive": {"rounds": 2, "width": 4, "sampler": "anneal"}},
+    )
+    report = run_manifest(manifest, output_dir=tmp_path / "accounting")
+    row = next(r for r in report["results"] if r["algorithm"] == "adaptive")
+    assert row["adaptive"]["sampler"] == "anneal"
+    assert row["adaptive"]["trials"] >= 0 and "operators" in row["adaptive"]
+    header = (tmp_path / "accounting" / "report.csv").read_text(encoding="utf-8").splitlines()[0]
+    for column in ("git_merges", "test_executions", "object_candidates", "prefix_reuses",
+                   "prefix_steps_reused", "orders_pruned"):
+        assert column in header
+    assert row["git_merges"] >= 0 and row["prefix_reuses"] >= 0
+    assert "prefix_reuses" in (tmp_path / "accounting" / "report.md").read_text(encoding="utf-8")
+
+
 def test_unavailable_artifacts_yield_blocked_status(fixture_repo, tmp_path, monkeypatch):
     report = run_manifest(_manifest(fixture_repo, repository=str(tmp_path / "missing")),
                           output_dir=tmp_path / "blocked")
@@ -166,3 +189,20 @@ def test_unavailable_artifacts_yield_blocked_status(fixture_repo, tmp_path, monk
     monkeypatch.setattr(oss_replay, "Verifier", Unavailable)
     report = run_manifest(_manifest(fixture_repo), output_dir=tmp_path / "no-engine")
     assert (report["status"], report["blocked"], report["results"]) == ("BLOCKED", True, [])
+
+
+def test_checked_in_real_manifest_validates_offline():
+    manifest = json.loads(
+        (ROOT / "benchmarks" / "cstp_oss_replay_manifest.json").read_text(encoding="utf-8")
+    )
+    validated = validate_manifest(manifest)
+    # The mirror lives in gitignored benchmark-data/: present locally after a replay, absent
+    # in CI. Validation must hold either way; only the ready flag may differ.
+    assert isinstance(validated["repository_ready"], bool)
+    assert validated["base_sha"] == "7d68f8118b9099d680cbdaebad55c233cee5071a"
+    assert len(validated["pr_heads"]) == 24
+    assert validated["algorithms"] == ["fifo", "greedy-small", "random", "adaptive", "exact"]
+    assert validated["optimization"]["adaptive"]["sampler"] == "anneal"
+    assert validated["optimization"]["prefix_pruning"] is True
+    assert validated["optimization"]["object_integration"] is True
+    assert validated["image_digest"].startswith("sha256:")

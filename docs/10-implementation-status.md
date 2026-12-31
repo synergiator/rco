@@ -530,6 +530,29 @@ pass/fail thresholds. The original end-to-end demo produced five verified local 
 this host. The full Python-only stack through the adaptive branch ran 849 tests successfully
 with four skips on Python 3.12.16 (three live Docker cases and one network case).
 
+### Real oss-replay comparison (RCO SOTA check)
+
+A real public queue was replayed end to end through `oss-replay` with the performance-stack
+stages enabled: `apache/cloudstack-terraform-provider` base
+`7d68f8118b9099d680cbdaebad55c233cee5071a`, 24 pinned PR heads, container backend with a
+pinned local arm64 image digest, budget 24, five algorithms (`fifo`, `greedy-small`, `random`,
+`adaptive`, `exact`), `prefix_pruning`, `object_integration` and adaptive Bayesian ranking with
+annealing proposals and overlap cost. Measured, one run, 1078.9 s total wall:
+fifo and greedy-small each accepted 20 PRs (same tree `bd2ae523…`), adaptive reached 15
+(BUDGET_EXHAUSTED), random 3, and exact with prefix pruning pruned 253 ordered starts and
+tightened the certified upper bound from 24 to 22 without reaching a passing size inside the
+budget. `fifo`/`adaptive` rows show real object-preview accounting (23/21 candidates, 228/178
+steps); `exact` made 488 Git merges. No independent oracle exists, so oracle fields are null and
+only certified bounds are reported. Manifest, reproduction steps, per-row object/prefix accounting
+and limits are in
+[`19-oss-replay-cstp-comparison.md`](19-oss-replay-cstp-comparison.md) and
+`benchmarks/cstp_oss_replay_manifest.json`. The replay's `report.csv`/`report.md` now include the
+search-stage accounting columns (`git_merges`, `test_executions`, `object_candidates`,
+`object_steps`, `object_fallbacks`, `object_rechecks`, `prefix_reuses`, `prefix_steps_reused`,
+`orders_pruned`) and each adaptive row records its `adaptive` stats. Passing a registry port in
+`image` now survives digest normalization (`127.0.0.1:5000/name@sha256:…`), which the local
+image required.
+
 ## GitLab provider
 
 Added strict, API-backed GitLab MR ingestion without changing the optimization domain or

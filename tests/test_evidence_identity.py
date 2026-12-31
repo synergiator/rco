@@ -434,6 +434,32 @@ def test_explicit_image_digest_is_used_without_asking_an_engine(monkeypatch):
     assert verifier.resolved_image == "example@sha256:" + "c" * 64
 
 
+def test_explicit_image_digest_keeps_a_registry_port(monkeypatch):
+    """A ``host:port/name`` image must keep its port; only a trailing tag is stripped."""
+    from rco import verification
+
+    assert verification.normalise_image_reference(
+        "127.0.0.1:5000/cstp-rco-golang", "sha256:" + "b" * 64
+    ) == "127.0.0.1:5000/cstp-rco-golang@sha256:" + "b" * 64
+    assert verification.normalise_image_reference(
+        "host:5000/ns/img:tag", "sha256:" + "d" * 64
+    ) == "host:5000/ns/img@sha256:" + "d" * 64
+    monkeypatch.setattr(verification, "resolve_image_digest", lambda image: "")
+    config = RunConfig.model_validate(
+        {
+            "verification": {
+                "backend": "container",
+                "image": "127.0.0.1:5000/cstp-rco-golang",
+                "image_digest": "sha256:" + "b" * 64,
+                "test": ["true"],
+            }
+        }
+    )
+    assert verification.Verifier(config).resolved_image == (
+        "127.0.0.1:5000/cstp-rco-golang@sha256:" + "b" * 64
+    )
+
+
 def test_failed_resolution_raises_instead_of_pretending_equivalence(monkeypatch):
     """If the tag cannot be resolved, the run must stop rather than verify something unknown."""
     from rco import verification

@@ -325,6 +325,10 @@ def _run_algorithm_row(algorithm: str, manifest: Mapping[str, Any],
             p["pruned"] for p in getattr(result, "proofs", []) or []
             if p.get("kind") == "ordered_prefix"
         ),
+        "adaptive": {
+            key: value for key, value in (getattr(result, "adaptive", None) or {}).items()
+            if key in {"scorer", "sampler", "trials", "improvements", "operators", "observations"}
+        },
         "reasons": {
             "oracle_optimum": "no independent oracle for real history; never invented",
             "oracle_gap_percent": "oracle optimum is unknown",
